@@ -54,11 +54,6 @@ def _tf_to_seconds(tf_str: str) -> int:
     return total
 
 
-# Master switch for the backfill's Step 4 (candle building + validation).
-# Disabled until the new candle logic is designed.
-BUILD_CANDLES_ENABLED = False
-
-
 class _PhaseTimer:
     """Times each backfill phase. Use `with timer.phase("name"):`.
 
@@ -131,7 +126,6 @@ class BackfillManager(ArchiveLoaderMixin):
                (which, for TF == history_native_tf, already include
                whatever tier 2 recovered)
             4. Whatever's left is reported as a genuine, unrecoverable gap
-        • Loading results into ohlc.save_candle() and validating counts
 
     Delegates all "what's missing" / "roll up 1m into higher TF" logic
     to GapDetector (gap_detector.py) — this class has no bucket math of
@@ -257,7 +251,6 @@ class BackfillManager(ArchiveLoaderMixin):
         # once per sync_1m_candle_cache() run (that method's own
         # get_fo_underlyings() call has a 24h internal cache, so this
         # costs nothing extra beyond the first call of the day) — see
-        # OHLCCollector.aggregate_ticks_to_candles()'s docstring and
         # fo_symbols.py's module docstring. Empty API_KEY -> empty set
         # -> every symbol treated as non-F&O (15:30), the same safe
         # default get_fo_underlyings() itself would produce.
@@ -342,11 +335,6 @@ class BackfillManager(ArchiveLoaderMixin):
         self.history_native_tf = (
             os.getenv("OPENALGO_HISTORY_INTERVAL", "1m").strip() or "1m"
         )
-
-        # (symbol, tf_str) -> count of candles that stayed missing after
-        # every fallback tier. Populated during _finalize_symbol, read by
-        # _validate.
-        self.missing_counts = {}
 
     # ─────────────────────────────────────────────
     # Setup
@@ -566,15 +554,12 @@ class BackfillManager(ArchiveLoaderMixin):
 
     def run_backfill(self, symbols, chunk_size: int = 20):
         """
-        Same end result as run() — local caches synced against the
-        main/history db, candles built and saved — but every phase is
-        chunked and discards each chunk's data before the next, so
-        peak RAM stays roughly proportional to one chunk of symbols
-        instead of all of them. Deliberately runs IN this process (not
-        a subprocess) because save_candles_bulk() populates the live
-        OHLCCollector's in-RAM ohlc_data dict, which live trading reads
-        from directly — see candle_builder.py's module docstring for
-        why a separate process would leave that dict empty.
+        Syncs the local caches (ticks, depth, 1m/history/daily candles)
+        against the main/history db. Every phase is chunked and discards
+        each chunk's data before the next, so peak RAM stays roughly
+        proportional to one chunk of symbols instead of all of them.
+        Candle building (timeframe candles from the local caches) has
+        been removed for now.
         """
         if self.conn is None:
             print("[BACKFILL][ERROR] No DB connection — skipping backfill", flush=True)
@@ -693,9 +678,9 @@ class BackfillManager(ArchiveLoaderMixin):
 
         # Step 1b — Tier-2 daily rollover: whatever day(s) have aged
         # out of the Tier-1 window since the last run get converted
-        # into candle1m_<symbol> (locally aggregated if that day's raw
-        # ticks are still cached+trusted, else fetched pre-aggregated
-        # from the main db) — see sync_1m_candle_cache()'s docstring.
+        # into candle1m_<symbol> (from the Parquet archive in load mode,
+        # else fetched pre-aggregated from the main db) — see
+        # sync_1m_candle_cache()'s docstring.
         with timer.phase("1b 1m candle cache"):
             self.sync_1m_candle_cache(symbols, start_ts, now, chunk_size=chunk_size)
 
@@ -783,34 +768,6 @@ class BackfillManager(ArchiveLoaderMixin):
                         f"history db's 1m candles (no Postgres tick pull)",
                         flush=True,
                     )
-
-        # Step 4 — candle building is WIRED OUT for now: it needs its
-        # own separate logic, to be worked on later. Set
-        # BUILD_CANDLES_ENABLED = True (top of this file) to restore the
-        # original behaviour. _validate() is skipped along with it since
-        # it only checks candle counts, which would all read
-        # "insufficient" with no candles built.
-        if BUILD_CANDLES_ENABLED:
-            # Step 4 — build + save candles from the now-correct local
-            # caches, chunked, discarding each symbol's raw ticks right
-            # after use. Candle building itself now lives in
-            # candle_builder.py (CandleBuilder) — imported here, not at
-            # module level, to avoid a circular import (candle_builder.py
-            # imports BackfillManager for its own standalone-script entry
-            # point). Runs in-process (see CandleBuilder's module
-            # docstring for why it can't be a separate OS process here).
-            from candles.candle_builder import CandleBuilder
-            candle_builder = CandleBuilder(
-                self.ohlc, self.timeframes, self.history_native_tf, self.gaps,
-                tick_writer=self.tick_writer, history_store=self.history_store,
-                candle1m_store=self.candle1m_store,
-            )
-            candle_builder.build_candles_from_local_cache(symbols, start_ts, now, chunk_size=chunk_size)
-            # _validate() reads self.missing_counts — merge CandleBuilder's
-            # own copy back in since it's a separate instance now.
-            self.missing_counts.update(candle_builder.missing_counts)
-
-            self._validate(symbols)
 
         try:
             self.conn.close()
@@ -1216,10 +1173,8 @@ class BackfillManager(ArchiveLoaderMixin):
         """
         Replaces the old Phase 1 (local-cache scan) + Phase 2 (main-db
         fetch) + the quote-tick half of the old Phase 3 phantom-row
-        cleanup — WITHOUT building any candles. Candle building has
-        moved to candle_builder.py, which runs as its own process and
-        reads the local cache fresh, AFTER this method has guaranteed
-        it's gap-free. This method's only job is: make the local tick
+        cleanup — WITHOUT building any candles. This method's only job
+        is: make the local tick
         cache correct. It never holds more than one chunk's ticks in
         RAM at a time, and never retains a DataFrame past the chunk
         it was fetched for.
@@ -2846,17 +2801,12 @@ class BackfillManager(ArchiveLoaderMixin):
     # Daily rollover (sync_1m_candle_cache): each day, as the Tier-1
     # boundary advances by one trading day, whatever day just fell out
     # of Tier 1 needs to land in Tier 2. Priority order:
-    #   1. That day's raw ticks already sitting locally in
-    #      quote_<symbol> (fetched yesterday, while it was still
-    #      Tier 1)? Gap-check them; if clean (or the gap matches a
-    #      confirmed outage), aggregate LOCALLY into 1m candles — no
-    #      network hit at all — then delete those raw ticks (Tier 1
-    #      only ever needs the last ~1-2 days, so they've served their
-    #      purpose).
-    #   2. Not present locally, or the gap check found an untrusted
-    #      hole? Ask the main db to aggregate that day server-side
-    #      (_fetch_1m_candles_from_main_db) instead of trusting an
-    #      incomplete/suspect local copy.
+    #   1. Pre-built candles from the Parquet archive's
+    #      <date>_candle1m.parquet (only in ARCHIVE_LOAD_TO_DB=1 mode).
+    #   2. Otherwise ask the main db to aggregate that day server-side
+    #      (_fetch_1m_candles_from_main_db).
+    # (Local tick -> 1m aggregation was removed along with candle
+    # building.) The old raw ticks are then pruned locally.
     # Either way, once a day is in candle1m_<symbol>, it's never
     # touched again — see has_range()'s use in sync_1m_candle_cache().
     # ─────────────────────────────────────────────
@@ -2994,11 +2944,7 @@ class BackfillManager(ArchiveLoaderMixin):
                                  + (secs_since_open_ms / 60000) * 60000
             bucket_ms          = bucket_local_ms - 19_800_000
         Pre-market ticks (local time-of-day < 9:15) are dropped via
-        the WHERE clause — matching
-        is_at_or_after_market_open_vectorized()'s filter in the local
-        pandas path, so a day built this way is indistinguishable from
-        one built by aggregating local ticks with
-        ohlc.aggregate_ticks_to_candles().
+        the WHERE clause (candles are aligned to the 9:15 open).
 
         Also caps the OTHER end of the day at this symbol's
         continuous-trading close — 15:15 for F&O/CAS-eligible symbols
@@ -3063,9 +3009,8 @@ class BackfillManager(ArchiveLoaderMixin):
                 ),
                 d AS (
                     -- "volume" is the feed's CUMULATIVE volume-traded-
-                    -- today counter, not a per-tick quantity (see
-                    -- OHLCCollector.aggregate_ticks_to_candles()'s
-                    -- docstring) — diff consecutive readings to recover
+                    -- today counter, not a per-tick quantity — diff
+                    -- consecutive readings to recover
                     -- each tick's own contribution. This query is
                     -- already scoped to a single calendar day (b's
                     -- WHERE clause), so no cross-day-boundary reset to
@@ -3113,81 +3058,6 @@ class BackfillManager(ArchiveLoaderMixin):
         if not rows:
             return pd.DataFrame(columns=cols)
         return pd.DataFrame(rows, columns=cols)
-
-    def _aggregate_local_ticks_to_1m(self, symbol: str, day_start_ms: int, day_end_ms: int):
-        """
-        Tier-2 preferred path: read this day's raw ticks straight out
-        of the LOCAL cache (quote_<symbol> — no network involved),
-        gap-check them, and if trustworthy aggregate to 1-minute
-        candles via ohlc.aggregate_ticks_to_candles() (the exact same
-        aggregation the live/Tier-1 path uses, so a Tier-2 day looks
-        identical to a Tier-1 day once built).
-
-        Returns (candles_df, trusted: bool). trusted=False means the
-        local ticks are missing or failed the gap check — the caller
-        (sync_1m_candle_cache) falls back to
-        _fetch_1m_candles_from_main_db() instead of using candles_df
-        (which will be empty in that case anyway).
-        """
-        cols = ["timestamp", "open", "high", "low", "close", "volume"]
-        if self.tick_writer is None:
-            return pd.DataFrame(columns=cols), False
-
-        # PostgresTickWriter physically splits live-feed ticks from
-        # BackfillManager-fetched ticks into separate tables
-        # (quote_<symbol>_live / quote_<symbol>_backfill — see
-        # PostgresTickWriter.read_ticks_combined()'s docstring). A day
-        # can easily have rows in BOTH by the time it's old enough to
-        # roll over, so this must read the merged view, not just the
-        # backfill-sourced half — read_ticks(source="backfill")
-        # default would silently miss anything the live feed wrote.
-        # SQLiteTickWriter has no such split (one unified table), so
-        # it has no read_ticks_combined() at all — fall back to its
-        # plain read_ticks(), which already IS the full picture.
-        read_combined = getattr(self.tick_writer, "read_ticks_combined", None)
-        if read_combined is not None:
-            rows = read_combined(symbol, day_start_ms, day_end_ms, kind="quote")
-        else:
-            rows = self.tick_writer.read_ticks(symbol, start_ms=day_start_ms, end_ms=day_end_ms, kind="quote")
-        if not rows:
-            return pd.DataFrame(columns=cols), False
-
-        ticks_df = pd.DataFrame(rows, columns=["timestamp", "ltp", "qty", "volume", "ltt"])
-        # Bucket/order by "ltt" (last TRADE time), not "timestamp" (packet
-        # time) — see OHLCCollector.aggregate_ticks_to_candles()'s
-        # docstring for why, and _fetch_1m_candles_from_main_db()'s SQL
-        # comment for the same fix on the main-DB fallback path. Falls
-        # back to "timestamp" only if ltt is null.
-        eff_ts_ms = ticks_df["ltt"].fillna(ticks_df["timestamp"])
-        ticks_df["ist_ts"] = pd.to_datetime(eff_ts_ms, unit="ms", utc=True).dt.tz_convert(tz_kolkata)
-
-        day_date = ticks_df["ist_ts"].iloc[0].date()
-        outage_windows = []
-        if self.conn_log_dir:
-            try:
-                from candles.gap_detector import connection_outage_windows
-                outage_windows = connection_outage_windows(self.conn_log_dir, day_date, "Quote")
-            except Exception:
-                outage_windows = []
-
-        last_ms = int(ticks_df["timestamp"].max())
-        gap_result = self.tick_gaps.find_cache_gap(ticks_df, last_ms, self.gap_threshold_secs, outage_windows)
-        trusted = gap_result["gap_ms"] is None or gap_result["confirmed_outage"]
-
-        if not trusted:
-            return pd.DataFrame(columns=cols), False
-
-        # Aggregate as if "now" were safely after this (fully past)
-        # day's close — nothing in an old day should ever be excluded
-        # as a "still forming" candle, which is the only thing `now`
-        # controls here (see aggregate_ticks_to_candles()'s docstring).
-        day_end_dt = datetime.fromtimestamp(day_end_ms / 1000, tz=tz_kolkata) + timedelta(days=1)
-        continuous_close_secs = (
-            CAS_CONTINUOUS_CLOSE_SECS if symbol.upper() in self._fo_underlyings
-            else MARKET_CLOSE_SECS
-        )
-        candles = self.ohlc.aggregate_ticks_to_candles(ticks_df, 60, day_end_dt, continuous_close_secs)
-        return candles, True
 
     def _prune_local_ticks_before(self, symbols: list, boundary_ms: int):
         """
@@ -3301,9 +3171,9 @@ class BackfillManager(ArchiveLoaderMixin):
         design. For every trading day between lookback_start (how far
         back MIN_CANDLES needs) and the Tier-1 boundary (exclusive —
         Tier 1 owns that day and everything after it), make sure
-        candle1m_<symbol> already has it; if not, fill it in (locally
-        aggregated if the raw ticks are cached+trusted, else fetched
-        pre-aggregated from the main db). Symbols that end up with
+        candle1m_<symbol> already has it; if not, fill it in (Parquet
+        archive in load mode, else fetched pre-aggregated from the main
+        db). Symbols that end up with
         every rollover day covered get their raw ticks older than the
         Tier-1 boundary pruned in ONE bulk call across ALL of them at
         the end (see _prune_local_ticks_before()) — not one delete per
@@ -3414,13 +3284,7 @@ class BackfillManager(ArchiveLoaderMixin):
                         parquet_hits["symbol_days"] += 1
                         continue
 
-                    # 2) Not in the archive — aggregate from trusted local ticks.
-                    candles, trusted = self._aggregate_local_ticks_to_1m(symbol, day_start_ms, day_end_ms)
-                    if trusted and not candles.empty:
-                        self.candle1m_store.save_candles(symbol, candles)
-                        continue
-
-                    # 3) Last resort: the main db.
+                    # 2) Not in the archive — the main db aggregates it.
                     if use_candle_parquet:
                         parquet_hits["fallback"] += 1
                     candles = self._fetch_1m_candles_from_main_db(symbol, day_start_ms, day_end_ms)
@@ -3464,49 +3328,3 @@ class BackfillManager(ArchiveLoaderMixin):
     # ─────────────────────────────────────────────
     # Validation
     # ─────────────────────────────────────────────
-
-    def _validate(self, symbols):
-        print("[BACKFILL] Validating candle counts...", flush=True)
-        all_ok   = True
-        any_gaps = False
-
-        for inst in symbols:
-            symbol = inst["symbol"]
-            for tf_str, _ in self.timeframes:
-                count = len(
-                    self.ohlc.ohlc_data.get(tf_str, {}).get(symbol, [])
-                )
-                missing = self.missing_counts.get((symbol, tf_str), 0)
-                verdict = self.tick_gaps.classify_symbol_tf(count, missing, self.min_candles)
-
-                if verdict == "insufficient":
-                    print(
-                        f"[BACKFILL][WARN] {symbol} {tf_str}: "
-                        f"{count}/{self.min_candles} candles — insufficient",
-                        flush=True,
-                    )
-                    all_ok = False
-                elif verdict == "gap":
-                    print(
-                        f"[BACKFILL] ⚠️  {symbol} {tf_str}: {count} candles "
-                        f"loaded, but {missing} candle(s) are DATA MISSING "
-                        f"(gap in main db + history db, not recoverable)",
-                        flush=True,
-                    )
-                    any_gaps = True
-                else:
-                    print(
-                        f"[BACKFILL] ✅ {symbol} {tf_str}: {count} candles",
-                        flush=True,
-                    )
-
-        if not all_ok:
-            print("[BACKFILL][WARN] Some symbols have insufficient candle history", flush=True)
-        elif any_gaps:
-            print(
-                "[BACKFILL] ⚠️  All symbols meet minimum candle count, "
-                "but some have DATA GAPS — see warnings above",
-                flush=True,
-            )
-        else:
-            print("[BACKFILL] ✅ All symbols have sufficient candle history, no gaps", flush=True)
