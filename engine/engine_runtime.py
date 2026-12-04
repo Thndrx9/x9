@@ -7,10 +7,9 @@ from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from engine.utils import load_symbols
 from market_data.websocket_connect import run_market_data_feeds
-from candles.ohlc import OHLCCollector, PreviousCandleGuard
+from candles.ohlc import OHLCCollector
 from market_data.depth_store import DepthStore
 from storage.tick_writer import TickWriter, HistoryCandleStore
-from candles.indicators import IndicatorEngine
 from trading.signal_generator import SignalGenerator
 from trading.executor import TradeExecutor
 from engine.market_time import (
@@ -225,8 +224,6 @@ async def run_engine(enable_trading: bool):
     # ticks arrive, leaving up to DEPTH_RAM_WINDOW_MINUTES of "no
     # history yet" right when it's most needed (right after a restart).
     ohlc.depth_store = depth_store
-    indicators       = IndicatorEngine(ohlc)
-    prev_candle_guard = PreviousCandleGuard(ohlc)
     signal_generator  = SignalGenerator(ohlc) if enable_trading else None
     executor          = TradeExecutor(ohlc) if enable_trading else None
 
@@ -275,21 +272,6 @@ async def run_engine(enable_trading: bool):
     # disconnect while the original backfill is still in flight only
     # compounds the same contention right when it matters most).
     backfill_lock = asyncio.Lock()
-
-    async def indicator_loop():
-        while not stop_event.is_set():
-            for s in symbols:
-                indicators.update(s["symbol"])
-                # indicators.update() is synchronous pandas work (~10ms+
-                # per symbol). Without this yield the whole 199-symbol
-                # pass runs as ONE uninterrupted block (seconds) on the
-                # event loop, during which the websocket readers and the
-                # OHLCCollector/DepthStore consumers can't run at all —
-                # that's what left market_data_queue / depth_data_queue
-                # sitting at ~1000 in the [WS][HEARTBEAT] lines. Yielding
-                # once per symbol lets them drain in between.
-                await asyncio.sleep(0)
-            await asyncio.sleep(1)
 
     async def _on_reconnect(mode_label: str, disconnect_dt, reconnect_dt):
         """
@@ -397,7 +379,6 @@ async def run_engine(enable_trading: bool):
         ))
         tasks.append(asyncio.create_task(ohlc.run()))
         tasks.append(asyncio.create_task(depth_store.run()))
-        tasks.append(asyncio.create_task(indicator_loop()))
         # Only matters once actually live for today — starting this
         # earlier (e.g. unconditionally at process start) would fire
         # immediately and wrongly short-circuit CASE 3's "waiting for
@@ -408,8 +389,6 @@ async def run_engine(enable_trading: bool):
         if executor:
             tasks.append(asyncio.create_task(signal_generator.run()))
             tasks.append(asyncio.create_task(executor.run()))
-        else:
-            tasks.append(asyncio.create_task(ohlc.monitor_loop(symbols, indicators)))
 
     # ── Backfill sequencing ───────────────────────────────────────────
     #
@@ -494,7 +473,7 @@ async def run_engine(enable_trading: bool):
         await executor.shutdown_async()
 
     # `tasks` only ever holds plain async loops (websocket feed dispatch,
-    # ohlc.run(), indicator_loop(), etc.) — none of them run synchronous
+    # ohlc.run(), depth_store.run(), etc.) — none of them run synchronous
     # work on a background thread, so cancelling them is genuinely
     # effective and immediate.
     for t in tasks:

@@ -2,12 +2,9 @@
 
 import os
 import re
-import sys
 import math
 import time
-import shutil
 import threading
-import subprocess
 import psycopg2
 import psycopg2.extras
 import pandas as pd
@@ -27,7 +24,7 @@ from candles.gap_detector import (
     CAS_CONTINUOUS_CLOSE_SECS,
 )
 from backfill.tick_gap_detector import TickGapDetector
-from backfill.archive_sync import ArchiveSync
+from backfill.archive_sync import ArchiveSync, ArchiveLoaderMixin
 from engine.fo_symbols import get_fo_underlyings
 
 load_dotenv()
@@ -117,7 +114,7 @@ class _PhaseTimer:
         print(f"[BACKFILL][TIME]   {'TOTAL':<{w}}  {self._fmt(total):>7}", flush=True)
 
 
-class BackfillManager:
+class BackfillManager(ArchiveLoaderMixin):
     """
     BackfillManager — ORCHESTRATION + DB I/O ONLY
     ------------------------------------------------
@@ -567,424 +564,6 @@ class BackfillManager:
     # Entry point
     # ─────────────────────────────────────────────
 
-    # ─────────────────────────────────────────────
-    # Parquet archive preload (completed days only)
-    #
-    # The main db is still the source of truth for TODAY (live session,
-    # mid-session auto-heal, mid-market start) and for gap resolution.
-    # But a day that has already ended doesn't need a row-by-row Postgres
-    # pull at all: upstream publishes it as two combined Parquet files
-    # (quote + depth, every symbol), which come down in one rsync call
-    # and are ~26x faster to turn into a DataFrame than a psycopg2 fetch
-    # (see archive_sync.py). This step drops those rows into the local
-    # cache through the same enqueue_backfill_rows() the Postgres fetch
-    # uses, so the normal scan/top-up that runs right after simply finds
-    # the completed day already covered and only pulls what's left
-    # (today) from the main db.
-    #
-    # Duplicate safety: the local writer has no dedup-on-timestamp, so
-    # each symbol is loaded for EXACTLY the range the normal path would
-    # have fetched from the main db for it — [fetch_start_ms,
-    # fetch_end_ms or end of day] as reported by scan_local_cache() —
-    # never blindly re-inserting rows that are already cached.
-    #
-    # A completed day is considered "already covered" for a symbol once
-    # its local cache reaches _ARCHIVE_COVERED_UNTIL. A symbol that
-    # stops printing earlier than that just triggers a (harmless,
-    # zero-row) archive read; the tail is left to the main-db top-up.
-    #
-    # Any failure here (host unreachable, file missing/corrupt, rsync
-    # absent) is logged and swallowed — the main-db path covers it.
-    # ─────────────────────────────────────────────
-    _ARCHIVE_COVERED_UNTIL = dtime(15, 0)
-
-    def _archive_needs(self, kind, symbols, window_start, day, chunk_size):
-        """{symbol: (from_ms, to_ms)} still missing from the local cache
-        for `day`, per scan_local_cache(). Empty = nothing to load."""
-        start_ms   = int(window_start.timestamp() * 1000)
-        covered_ms = int(datetime.combine(day, self._ARCHIVE_COVERED_UNTIL).replace(tzinfo=tz_kolkata).timestamp() * 1000)
-        day_end_ms = self._day_bounds_ms(day)[1]
-
-        conn = self.tick_writer.open_read_connection()
-        try:
-            gap_map = self.tick_gaps.scan_local_cache(
-                symbols, self.tick_writer, start_ms, covered_ms,
-                self.gap_threshold_secs, [], chunk_size=chunk_size, conn=conn, kind=kind,
-            )
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception as exc:
-                    print(f"[BACKFILL][WARN] closing archive cache-check connection failed: {exc}", flush=True)
-
-        need = {}
-        for symbol, e in gap_map.items():
-            if e["fetch_start_ms"] is None:
-                continue
-            need[symbol] = (e["fetch_start_ms"], e.get("fetch_end_ms") or day_end_ms)
-        return need
-
-    def _load_archive_kind(self, kind, path, need, chunk_size, background: bool = False):
-        """Read `need`'s symbols out of the archive file in chunks and
-        enqueue them to the local writer. Returns (symbols_loaded, rows).
-
-        background=True: running on the archive loader thread alongside
-        the main-db fetch, so the in-place "\\r" progress bar is NOT
-        used (two writers fighting over one terminal line garble it) —
-        a plain line is printed at each 25% instead."""
-        names = list(need)
-        loaded, rows_total = 0, 0
-        next_mark = 25
-
-        # Say which symbols the archive file doesn't contain at all, rather
-        # than leaving a bare "195/199" to puzzle over. They are not lost —
-        # the normal main-db path below picks them up.
-        missing = self._archive.unmatched(path, names)
-        if missing:
-            shown = ", ".join(missing[:10])
-            more = f" (+{len(missing) - 10} more)" if len(missing) > 10 else ""
-            print(
-                f"[BACKFILL][ARCHIVE][WARN] {kind}: {len(missing)} symbol(s) not found "
-                f"in the archive file, previous day falls back to history 1m candles: {shown}{more}",
-                flush=True,
-            )
-
-        for i in range(0, len(names), chunk_size):
-            chunk = names[i:i + chunk_size]
-            frames = self._archive.read_chunk(kind, path, chunk)
-            for symbol, g in frames.items():
-                lo, hi = need[symbol]
-                g = g[(g["timestamp"] >= lo) & (g["timestamp"] <= hi)]
-                if g.empty:
-                    continue
-                g = g.copy()
-                g["ist_ts"] = pd.to_datetime(g["timestamp"], unit="ms", utc=True).dt.tz_convert(tz_kolkata)
-                # Same market-hours/weekday filter the main-db fetch applies.
-                g = g[is_market_hours_weekday_vectorized(g["ist_ts"])]
-                if g.empty:
-                    continue
-                if kind == "depth":
-                    g = g.drop(columns=["ist_ts"])   # depth path never carried it
-                self.tick_writer.enqueue_backfill_rows(symbol, g.reset_index(drop=True), kind=kind)
-                loaded += 1
-                rows_total += len(g)
-            del frames
-            done_n = min(i + chunk_size, len(names))
-            if not background:
-                self._progress(f"Loading {kind} archive", done_n, len(names))
-            elif names and done_n * 100 >= next_mark * len(names):
-                print(
-                    f"[BACKFILL][ARCHIVE] (background) loading {kind} archive: "
-                    f"{done_n}/{len(names)} symbols",
-                    flush=True,
-                )
-                while next_mark <= done_n * 100 // len(names):
-                    next_mark += 25
-        return loaded, rows_total
-
-    def _archive_today_eligible(self, now) -> bool:
-        """True once TODAY's session is over and upstream has published
-        today's Parquet files: a trading day, and now >= ARCHIVE_TODAY_AFTER
-        (default 16:00 IST). Set ARCHIVE_TODAY_AFTER=off to disable."""
-        raw = os.getenv("ARCHIVE_TODAY_AFTER", "16:00").strip().lower()
-        if raw in ("off", "0", "no", "false", ""):
-            return False
-        try:
-            hh, mm = raw.split(":")
-            cutoff = dtime(int(hh), int(mm))
-        except Exception:
-            cutoff = dtime(16, 0)
-        return bool(is_trading_day(now.date())) and now.time() >= cutoff
-
-    def _archive_plan_kind(self, kind, window_start, symbols, now, chunk_size: int, allow_today: bool = False):
-        """What does the local cache still need from the archive for
-        `kind`? Returns (day, need) or None when there is nothing to
-        load (window is today, or nothing missing locally). Local-cache
-        read only — fast, no network. allow_today=True is only passed
-        once today's file is published (see _archive_today_eligible)."""
-        day = window_start.date()
-        if day >= now.date() and not allow_today:
-            return None  # today is never served from the archive mid-session
-        need = self._archive_needs(kind, symbols, window_start, day, chunk_size)
-        return (day, need) if need else None
-
-    def _archive_download_kind(self, kind, day, need):
-        """Download ONE kind's Parquet file (its own rsync call). Returns
-        a job dict for the loader, or None if the file isn't available
-        (the previous day then falls back to the history db's 1m candles)."""
-        path = self._archive.ensure_files(day, [kind]).get(kind)
-        if path is None:
-            print(
-                f"[BACKFILL][ARCHIVE][WARN] no {kind} archive for {day} — "
-                f"{len(need)} symbol(s) fall back to the history db's 1m candles",
-                flush=True,
-            )
-            return None
-        return {"kind": kind, "day": day, "path": path, "need": need}
-
-    def _archive_worker(self, jobs: list, chunk_size: int, done: dict, incomplete: dict):
-        """Background loader thread: loads the downloaded archive files
-        into the local db (read parquet -> enqueue_backfill_rows), quote
-        then depth, while the main thread carries on with the main-db
-        fetch for today. Never raises. A kind is flagged `incomplete` if
-        its load failed or the file lacked some symbols — run_backfill
-        only reports that (history 1m candles cover it; no Postgres
-        previous-day pull). `done[kind]` is always set, success or not."""
-        verify_jobs = []   # files that loaded OK — verified once ALL loads are done
-        # A kind can now have two jobs (previous day + today): only set its
-        # `done` event after the LAST one, or waiters would resume early.
-        remaining = {}
-        for j in jobs:
-            remaining[j["kind"]] = remaining.get(j["kind"], 0) + 1
-        for job in jobs:
-            kind, day = job["kind"], job["day"]
-            try:
-                if self._archive.unmatched(job["path"], list(job["need"])):
-                    incomplete[kind] = True   # (_load_archive_kind prints which)
-                loaded, rows = self._load_archive_kind(
-                    kind, job["path"], job["need"], chunk_size, background=True
-                )
-                # Committed before `done` is set: whoever waits on this
-                # kind re-scans the local cache right after.
-                self.tick_writer.flush_and_wait()
-                print(
-                    f"[BACKFILL][ARCHIVE] {kind} {day}: {loaded}/{len(job['need'])} symbol(s) "
-                    f"loaded from Parquet ({rows} row(s))",
-                    flush=True,
-                )
-                verify_jobs.append((kind, day, job["path"]))
-            except Exception as exc:
-                # Unreadable/truncated file — drop it so the next run
-                # re-downloads, and let the main db cover it.
-                incomplete[kind] = True
-                self._archive.discard_local(day, kind)
-                print(
-                    f"[BACKFILL][ARCHIVE][WARN] could not read {kind} archive for {day} "
-                    f"({exc}) — discarded local copy; history 1m candles will cover it",
-                    flush=True,
-                )
-            finally:
-                remaining[kind] -= 1
-                if remaining[kind] <= 0:
-                    done[kind].set()
-
-        # Both daily files are now loaded (every `done` event is set, so the
-        # main thread is not waiting on anything below): verify them.
-        # Informational only — must never break or delay the backfill.
-        if verify_jobs:
-            try:
-                self._verify_archive_files(verify_jobs)
-            except Exception as exc:
-                print(f"[ARCHIVE][VERIFY][WARN] verification skipped: {exc}", flush=True)
-
-    def _verify_archive_files(self, verify_jobs):
-        """
-        Per-second completeness check of the daily Parquet files that were
-        just loaded (parquet_verify.py: every second 09:15–15:30 IST must
-        have data; short gaps are tolerated; with --check-ltt each gap is
-        labelled "late arrival" vs "feed gap").
-
-        Runs parquet_verify.py as a SEPARATE low-priority process, one file
-        at a time (quote, then depth): the check is CPU/RAM heavy on a
-        multi-million-row file, and in-process it would compete with the
-        live WebSocket loop for the GIL. The full report is saved next to
-        the file as <name>_verify.txt; the log gets a summary.
-
-        Env: ARCHIVE_VERIFY_ENABLED (1), ARCHIVE_VERIFY_CHECK_LTT (1),
-             ARCHIVE_VERIFY_MAX_GAP (3 s), ARCHIVE_VERIFY_TIMEOUT (1800 s).
-        """
-        def _env_on(name, default="1"):
-            return os.getenv(name, default).strip().lower() not in ("0", "false", "no", "off", "")
-
-        if not _env_on("ARCHIVE_VERIFY_ENABLED"):
-            return
-        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "backfill", "parquet_verify.py")
-        if not os.path.isfile(script):
-            print("[ARCHIVE][VERIFY][WARN] backfill/parquet_verify.py not found — skipping", flush=True)
-            return
-        check_ltt = _env_on("ARCHIVE_VERIFY_CHECK_LTT")
-        max_gap = os.getenv("ARCHIVE_VERIFY_MAX_GAP", "3").strip() or "3"
-        try:
-            timeout = int(os.getenv("ARCHIVE_VERIFY_TIMEOUT", "1800"))
-        except ValueError:
-            timeout = 1800
-        nice = ["nice", "-n", "10"] if shutil.which("nice") else []
-
-        for kind, day, path in verify_jobs:
-            cmd = nice + [sys.executable, script, str(path), "--max-ignored-gap", max_gap]
-            if check_ltt:
-                cmd.append("--check-ltt")
-            t0 = time.time()
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                print(f"[ARCHIVE][VERIFY][WARN] {kind} {day}: still running after {timeout}s — gave up", flush=True)
-                continue
-            except Exception as exc:
-                print(f"[ARCHIVE][VERIFY][WARN] {kind} {day}: could not run verifier ({exc})", flush=True)
-                continue
-
-            out = ((proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")).strip()
-            report = os.path.splitext(str(path))[0] + "_verify.txt"
-            try:
-                with open(report, "w", encoding="utf-8") as fh:
-                    fh.write(out + "\n")
-            except OSError:
-                report = None
-
-            if proc.returncode == 0:
-                verdict = "PASS"
-            elif proc.returncode == 1:
-                verdict = "FAIL"
-            else:
-                verdict = f"ERROR (exit {proc.returncode})"
-            suffix = f" | report: {report}" if (report and proc.returncode != 0) else ""
-            print(f"[ARCHIVE][VERIFY] {kind} {day}: {verdict} ({time.time() - t0:.0f}s){suffix}", flush=True)
-
-            # Detail only when something is wrong; PASS stays a single line.
-            if proc.returncode != 0:
-                lines = out.splitlines()
-                shown = lines[:10]
-                for ln in shown:
-                    print(f"[ARCHIVE][VERIFY]   {ln}", flush=True)
-                if len(lines) > len(shown):
-                    print(f"[ARCHIVE][VERIFY]   ... {len(lines) - len(shown)} more line(s) in report", flush=True)
-
-    def _preload_from_archive(self, symbols, now, chunk_size: int = 20):
-        """
-        Parquet archive, so that Postgres never waits on a load:
-
-          1. DOWNLOAD quote, then depth — one after the other (one rsync
-             each, never in parallel), with nothing running in between.
-             This is all run_backfill waits for.
-          2. Only once BOTH downloads are complete, LOADING into the
-             local db starts on ONE background thread (quote, then
-             depth), while run_backfill goes straight on to fetch
-             TODAY's session from Postgres for both quote and depth.
-
-        The archive always holds the previous trading day complete, so
-        Postgres only ever needs to supply today. Sets self._archive_bg:
-        {"done": {kind: Event}, "loading": {kind...}, "incomplete": {kind: True}}.
-        """
-        done = {"quote": threading.Event(), "depth": threading.Event()}
-        self._archive_bg = {"done": done, "loading": set(), "incomplete": {}, "today": set()}
-        if self.tick_writer is None or not getattr(self._archive, "enabled", False):
-            done["quote"].set(); done["depth"].set()
-            return
-
-        jobs = []
-        try:
-            # What's missing locally — quick, sequential (shares one writer / gap scanner).
-            # Ordered list of (kind, day, need). Previous trading day first;
-            # then — once the session is over and today's files are
-            # published (>= 16:00 IST) — today as well, so Postgres has
-            # (almost) nothing left to supply.
-            plans = []
-            # Previous trading day's TICK (quote) / depth data comes from
-            # Parquet (candles come prebuilt from Postgres, but ticks and
-            # depth do not). ARCHIVE_PREV_DAY_KINDS picks which kinds:
-            # default "quote,depth"; "quote" for ticks only; "off" for none.
-            _pk = os.getenv("ARCHIVE_PREV_DAY_KINDS", "quote,depth").strip().lower()
-            prev_kinds = set() if _pk in ("off", "none", "0", "") else {k.strip() for k in _pk.split(",")}
-            for kind, window_start in (
-                ("quote", self._tier1_boundary_start(now)),
-                ("depth", self._compute_depth_lookback_start(now)),
-            ):
-                if kind not in prev_kinds:
-                    continue
-                plan = self._archive_plan_kind(kind, window_start, symbols, now, chunk_size)
-                if plan is not None:
-                    plans.append((kind, plan[0], plan[1]))
-            self._archive_bg["today"] = set()
-            if self._archive_today_eligible(now):
-                today_open_dt = datetime.combine(now.date(), dtime(9, 15, 0)).replace(tzinfo=tz_kolkata)
-                for kind in ("quote", "depth"):
-                    plan = self._archive_plan_kind(kind, today_open_dt, symbols, now, chunk_size, allow_today=True)
-                    if plan is not None:
-                        plans.append((kind, plan[0], plan[1]))
-                        self._archive_bg["today"].add(kind)
-                if self._archive_bg["today"]:
-                    print(
-                        f"[BACKFILL][ARCHIVE] session over (>= {os.getenv('ARCHIVE_TODAY_AFTER', '16:00')} IST) "
-                        f"— also fetching TODAY's Parquet ({', '.join(sorted(self._archive_bg['today']))})",
-                        flush=True,
-                    )
-
-            # Downloads run ONE AFTER ANOTHER (quote, then depth) — never at
-            # the same time, so they don't split the bandwidth — and nothing
-            # else runs between them: no loading, no Postgres. The plans
-            # above were already computed, so depth's download starts the
-            # moment quote's ends.
-            results = []
-            for kind, day, need in plans:
-                try:
-                    results.append((kind, day, self._archive_download_kind(kind, day, need)))
-                except Exception as exc:
-                    print(f"[BACKFILL][ARCHIVE][WARN] {kind} {day} archive download failed: {exc}", flush=True)
-                    results.append((kind, day, None))
-                    if day == now.date():
-                        self._archive_bg["today"].discard(kind)
-
-            for kind in ("quote", "depth"):
-                kind_jobs = [j for k, d, j in results if k == kind and j is not None]
-                if not kind_jobs:
-                    done[kind].set()                 # nothing to wait for on this kind
-                    if kind in self._archive_bg["today"]:
-                        self._archive_bg["today"].discard(kind)   # today's file unavailable → Postgres path
-                    continue
-                jobs.extend(kind_jobs)
-                self._archive_bg["loading"].add(kind)
-            # A today-job whose download failed must not hold back the Postgres fetch.
-            for k, d, j in results:
-                if j is None and d == now.date():
-                    self._archive_bg["today"].discard(k)
-
-            if not jobs:
-                print("[BACKFILL][ARCHIVE] nothing to load from the Parquet archive", flush=True)
-                return
-            loader = threading.Thread(
-                target=self._archive_worker,
-                args=(jobs, chunk_size, done, self._archive_bg["incomplete"]),
-                name="archive-loader", daemon=True,
-            )
-            self._archive_bg["thread"] = loader
-            loader.start()
-            print(
-                "[BACKFILL][ARCHIVE] downloads complete — loading into the local db "
-                "in the background, continuing with today's main-db fetch",
-                flush=True,
-            )
-        except Exception as exc:
-            # Only reachable before the loader thread started (planning /
-            # download bookkeeping) — fall back to the plain main-db path.
-            print(f"[BACKFILL][ARCHIVE][WARN] archive preload skipped: {exc}", flush=True)
-            self._archive_bg["loading"].clear()
-            self._archive_bg["today"].clear()
-            for ev in done.values():
-                ev.set()
-
-    def _archive_loading(self, kind) -> bool:
-        """True if a background load was started for `kind` this run."""
-        bg = getattr(self, "_archive_bg", None)
-        return bool(bg) and kind in bg["loading"]
-
-    def _archive_incomplete(self, kind) -> bool:
-        """True if `kind`'s archive load failed or the file lacked symbols."""
-        bg = getattr(self, "_archive_bg", None)
-        return bool(bg) and bool(bg["incomplete"].get(kind))
-
-    def _archive_wait(self, kind):
-        """Block until `kind`'s background archive load has finished
-        (immediately if none was started)."""
-        bg = getattr(self, "_archive_bg", None)
-        if not bg:
-            return
-        ev = bg["done"][kind]
-        if not ev.is_set():
-            print(f"[BACKFILL][ARCHIVE] waiting for background {kind} archive load to finish...", flush=True)
-            ev.wait()
-
     def run_backfill(self, symbols, chunk_size: int = 20):
         """
         Same end result as run() — local caches synced against the
@@ -1050,8 +629,8 @@ class BackfillManager:
         # Only the Parquet DOWNLOADS (quote then depth, one after another) block here;
         # loading them into the local db continues on a background thread
         # (see _preload_from_archive).
-        with timer.phase("0  parquet download"):
-            self._preload_from_archive(symbols, now, chunk_size=chunk_size)
+        with timer.phase("0  parquet download + verify"):
+            self._preload_from_archive(symbols, now, chunk_size=chunk_size, candle_start=start_ts)
 
         # Step 1 — make the local tick cache correct (no candles yet).
         # Only fetches/keeps raw ticks from the Tier-1 boundary onward
@@ -1067,18 +646,36 @@ class BackfillManager:
         # anything it lacks falls back to the history db's 1m candles).
         quote_bg = self._archive_loading("quote")
         depth_bg = self._archive_loading("depth")
-        # Archive on = it owns the previous trading day (99.99% of the time
-        # it is complete); if a symbol/day is ever missing from it, the
-        # previous day for that symbol comes from the history db's
-        # pre-built 1m candles (Step 2), NOT from a Postgres tick pull.
-        # So Postgres only ever supplies today's session.
-        archive_on = self.tick_writer is not None and getattr(self._archive, "enabled", False)
+        # Who supplies the previous trading day's (and, post-close, today's)
+        # ticks? Postgres is skipped for a period ONLY when its Parquet file
+        # was downloaded AND verified complete this run (every second of
+        # market hours, every symbol present — see
+        # _archive_download_and_verify). A file that failed verification, is
+        # missing or lacks symbols simply leaves that period to Postgres, as
+        # before. In the old ARCHIVE_LOAD_TO_DB=1 mode the archive is loaded
+        # into the local db and owns the previous day instead.
+        load_mode = (
+            self.tick_writer is not None
+            and getattr(self._archive, "enabled", False)
+            and self._archive_load_enabled()
+        )
         today_open = datetime.combine(now.date(), dtime(9, 15, 0)).replace(tzinfo=tz_kolkata)
+        quote_prev = load_mode or self._archive_day_verified("quote", tier1_start.date())
+        quote_today = self._archive_day_verified("quote", now.date())
         step1_start = tier1_start
         run_step1 = True
-        if archive_on:
+        if quote_prev:
             step1_start = max(tier1_start, today_open)
             run_step1 = now > today_open   # pre-market / non-trading day: nothing of today's to fetch
+        if quote_today:
+            run_step1 = False              # all of today is in a verified Parquet
+        if quote_prev or quote_today:
+            print(
+                f"[BACKFILL] Ticks: Postgres "
+                + ("skipped entirely" if not run_step1 else f"only from {step1_start.strftime('%Y-%m-%d %H:%M')}")
+                + " (verified Parquet covers the rest)",
+                flush=True,
+            )
         today_arch = getattr(self, "_archive_bg", None) or {}
         today_arch = today_arch.get("today", set())
         if run_step1 and "quote" in today_arch:
@@ -1141,9 +738,20 @@ class BackfillManager:
         # archive owns the previous day — scanning it mid-load would
         # re-fetch and duplicate it).
         depth_start, run_depth = None, True
-        if archive_on:
+        depth_prev = load_mode or self._archive_day_verified("depth", self._compute_depth_lookback_start(now).date())
+        depth_today = self._archive_day_verified("depth", now.date())
+        if depth_prev:
             depth_start = max(self._compute_depth_lookback_start(now), today_open)
             run_depth = now > today_open   # pre-market / non-trading day: nothing of today's
+        if depth_today:
+            run_depth = False              # all of today is in a verified Parquet
+        if depth_prev or depth_today:
+            print(
+                "[BACKFILL] Depth: Postgres "
+                + ("skipped entirely" if not run_depth else f"only from {(depth_start or today_open).strftime('%Y-%m-%d %H:%M')}")
+                + " (verified Parquet covers the rest)",
+                flush=True,
+            )
         if run_depth:
             if "depth" in today_arch:
                 with timer.phase("3a wait: today's depth parquet load"):
@@ -3720,6 +3328,60 @@ class BackfillManager:
         # call of the day. See __init__'s comment on self.api_key.
         self._fo_underlyings = get_fo_underlyings(self.api_key) if self.api_key else set()
 
+        # Pre-built 1m candles from the Parquet archive
+        # (<date>/<date>_candle1m.parquet) — tried BEFORE the main-db
+        # fallback for every rollover day (trading day -2 and older; the
+        # previous trading day stays on raw ticks, see _tier1_boundary_start).
+        # A day's file is downloaded + read ONCE, lazily, the first time
+        # some symbol actually needs that day — so a fully rolled-over
+        # cache never touches the network. ARCHIVE_CANDLE_PARQUET=0 turns
+        # this off (straight back to the main db).
+        use_candle_parquet = (
+            getattr(self._archive, "enabled", False)
+            and self._archive_load_enabled()          # download+verify mode never loads candles
+            and os.getenv("ARCHIVE_CANDLE_PARQUET", "1").strip().lower() not in ("0", "false", "no", "off", "")
+        )
+        parquet_days = {}          # day -> {symbol: DataFrame} or None (unavailable)
+        parquet_hits = {"rows": 0, "symbol_days": 0, "fallback": 0}
+        all_names = [inst["symbol"] for inst in symbols]
+
+        def _parquet_candles(day, symbol, day_start_ms, day_end_ms):
+            if not use_candle_parquet:
+                return None
+            if day not in parquet_days:
+                data = None
+                try:
+                    path = self._archive.ensure_files(day, ["candle1m"]).get("candle1m")
+                    if path:
+                        data = self._archive.read_candle1m(path, all_names)
+                        print(f"[BACKFILL][ARCHIVE] candle1m {day}: {len(data)} symbol(s) from Parquet", flush=True)
+                except Exception as exc:
+                    print(f"[BACKFILL][ARCHIVE][WARN] candle1m {day} unreadable ({exc}) — using main db", flush=True)
+                    try:
+                        self._archive.discard_local(day, "candle1m")
+                    except Exception:
+                        pass
+                parquet_days[day] = data
+            data = parquet_days[day]
+            if not data:
+                return None
+            df = data.get(symbol)
+            if df is None or df.empty:
+                return None
+            df = df[(df["timestamp"] >= day_start_ms) & (df["timestamp"] <= day_end_ms)]
+            # Same session bounds as every other candle path: from 09:15,
+            # and up to this symbol's continuous-trading close — 15:15 for
+            # F&O/CAS-eligible symbols (their closing-auction minutes are
+            # not candles), 15:30 otherwise. See
+            # _build_1m_candles_from_main_db_ticks() / fo_symbols.py.
+            close_secs = (
+                CAS_CONTINUOUS_CLOSE_SECS if symbol.upper() in self._fo_underlyings
+                else MARKET_CLOSE_SECS
+            )
+            secs = ((df["timestamp"] + 19_800_000) // 1000) % 86400     # IST seconds since midnight
+            df = df[(secs >= 33_300) & (secs < close_secs)]
+            return None if df.empty else df
+
         covered_symbols = []
         total = len(symbols)
         for i in range(0, total, chunk_size):
@@ -3729,18 +3391,38 @@ class BackfillManager:
                 all_days_covered = True
 
                 for day in rollover_days:
+                    # A candle Parquet that verified complete (every minute,
+                    # every symbol) is the source for that day — no fetch,
+                    # no local aggregation, no Postgres.
+                    if self._archive_day_verified("candle1m", day):
+                        continue
+
                     day_start_ms, day_end_ms = self._day_bounds_ms(day)
 
                     if self.candle1m_store.has_range(symbol, day_start_ms, day_end_ms):
                         continue  # already rolled over — never re-fetched
 
+                    # 1) Pre-built candles from the Parquet archive FIRST — one
+                    #    small file read per day (cached), no local-tick work.
+                    #    (Aggregating the day's raw local ticks first meant
+                    #    reading + gap-checking ~22k ticks per symbol per day
+                    #    just to throw them away when untrusted.)
+                    pq_candles = _parquet_candles(day, symbol, day_start_ms, day_end_ms)
+                    if pq_candles is not None:
+                        self.candle1m_store.save_candles(symbol, pq_candles)
+                        parquet_hits["rows"] += len(pq_candles)
+                        parquet_hits["symbol_days"] += 1
+                        continue
+
+                    # 2) Not in the archive — aggregate from trusted local ticks.
                     candles, trusted = self._aggregate_local_ticks_to_1m(symbol, day_start_ms, day_end_ms)
                     if trusted and not candles.empty:
                         self.candle1m_store.save_candles(symbol, candles)
                         continue
 
-                    # Local ticks missing or untrusted — fall back to
-                    # server-side aggregation against the main db.
+                    # 3) Last resort: the main db.
+                    if use_candle_parquet:
+                        parquet_hits["fallback"] += 1
                     candles = self._fetch_1m_candles_from_main_db(symbol, day_start_ms, day_end_ms)
                     if not candles.empty:
                         self.candle1m_store.save_candles(symbol, candles)
@@ -3756,6 +3438,13 @@ class BackfillManager:
                     covered_symbols.append(symbol)
 
             self._progress("Syncing 1m candle cache", min(i + chunk_size, total), total)
+
+        if use_candle_parquet and (parquet_hits["symbol_days"] or parquet_hits["fallback"]):
+            print(
+                f"[BACKFILL] 1m candles: {parquet_hits['symbol_days']} symbol-day(s) from Parquet "
+                f"({parquet_hits['rows']} rows), {parquet_hits['fallback']} from main db",
+                flush=True,
+            )
 
         # One bulk prune across every fully-covered symbol, instead of
         # one delete per symbol as the loop above went — see

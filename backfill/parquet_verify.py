@@ -14,6 +14,14 @@ per-symbol files (ABB-2026-W44-quote.parquet) or any parquet with a timestamp co
 
 Exit code: 0 = every file passed, 1 = some file failed / errored (handy for cron / CI).
 
+1m CANDLE files (<DD-MM-YYYY>_candle1m.parquet, recognised by name) are checked per MINUTE
+per SYMBOL instead of per second: every expected symbol needs a candle for every minute
+09:15..15:29 (09:15..15:14 for the 15:15-CAS symbols in --cas-symbols); --expect-symbols
+fails a symbol absent from the file; --candle-max-gap tolerates short runs (default strict);
+--no-cas-list checks every symbol only up to --cas-close when the CAS list is unavailable.
+
+    uv run parquet_verify.py 26-11-2026_candle1m.parquet --cas-symbols RELIANCE,TCS --expect-symbols RELIANCE,TCS,INFY
+
 HOW IT WORKS
   1. Timestamp column: 'timestamp', 'ts', 'time', 'datetime' (else the first column whose
      name contains 'time').  Only this column is read.  Epoch numbers (s/ms/us/ns, auto-
@@ -515,6 +523,127 @@ def summary_df(results):
 
 
 # =====================================================================
+# 1m CANDLE files (<DD-MM-YYYY>_candle1m.parquet) — per-MINUTE, per-SYMBOL
+# =====================================================================
+IST_OFFSET_MS = 19_800_000                       # +05:30
+CANDLE_TS_NAMES = ("ts_ms", "timestamp", "ts")
+CANDLE_DAY_RE = re.compile(r"(?<!\d)(\d{2})-(\d{2})-(\d{4})(?!\d)")     # DD-MM-YYYY in the file name
+
+
+def is_candle_file(path):
+    return "candle1m" in Path(path).name.lower()
+
+
+def _norm_sym(sym):
+    return re.sub(r"[^A-Za-z0-9]", "", str(sym)).upper()
+
+
+def _min_of_day(t):
+    return t.hour * 60 + t.minute
+
+
+def _mm_hm(minute):
+    return f"{minute // 60:02d}:{minute % 60:02d}"
+
+
+def _minute_runs(sorted_minutes):
+    """[(start, end_inclusive)] runs of consecutive minutes."""
+    out = []
+    for m in sorted_minutes:
+        if out and m == out[-1][1] + 1:
+            out[-1][1] = m
+        else:
+            out.append([m, m])
+    return [(a, b) for a, b in out]
+
+
+def verify_candle_file(path, a):
+    """
+    Does this candle file have a candle for EVERY MINUTE of market hours, for
+    EVERY symbol?  Expected minutes per symbol: --open .. --close-1 (09:15..15:29
+    = 375 candles); symbols in --cas-symbols stop earlier (--cas-close, 15:15:
+    09:15..15:14 = 360 candles). A run of missing minutes <= --candle-max-gap
+    (default 0 = strict) is tolerated. With --expect-symbols a symbol absent
+    from the file fails. Candles outside the session bounds are only counted
+    (info line), never a failure. --no-cas-list (CAS list unavailable) checks
+    every symbol only up to --cas-close instead of guessing.
+    Returns (ok, [report lines]).
+    """
+    schema = set(pq.read_schema(path).names)
+    ts_col = next((c for c in CANDLE_TS_NAMES if c in schema), None)
+    if "symbol" not in schema or ts_col is None:
+        raise ValueError(f"need a 'symbol' column and one of {CANDLE_TS_NAMES}; file has {sorted(schema)}")
+
+    df = pq.read_table(path, columns=["symbol", ts_col]).to_pandas()
+    df = df[df[ts_col].notna()]
+    ts = df[ts_col]
+    ms = ts.astype("int64") // 1_000_000 if pd.api.types.is_datetime64_any_dtype(ts) else ts.astype("int64")
+    local_ms = ms + IST_OFFSET_MS
+    df = pd.DataFrame({
+        "key": df["symbol"].map(_norm_sym),
+        "name": df["symbol"].astype(str),
+        "day": local_ms // 86_400_000,
+        "minute": (local_ms // 60_000) % 1440,
+    })
+
+    # Which day? File name first, else the day with the most rows.
+    m = CANDLE_DAY_RE.search(Path(path).name)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        day_num = int(pd.Timestamp(year=y, month=mo, day=d).value // 86_400_000_000_000)
+        day_label = f"{d:02d}-{mo:02d}-{y}"
+    elif not df.empty:
+        day_num = int(df["day"].mode().iloc[0])
+        day_label = str(pd.Timestamp(day_num * 86_400_000, unit="ms").date())
+    else:
+        day_num, day_label = 0, "?"
+    df = df[df["day"] == day_num]
+
+    open_m, close_m, cas_m = _min_of_day(a.open_t), _min_of_day(a.close_t), _min_of_day(a.cas_close)
+    if a.no_cas_list:
+        close_m = cas_m
+    cas = {_norm_sym(s) for s in a.cas_symbols.split(",") if s.strip()}
+    expect = [s.strip() for s in a.expect_symbols.split(",") if s.strip()]
+
+    present = {k: np.unique(g.to_numpy()) for k, g in df.groupby("key")["minute"]}
+    name_of = df.drop_duplicates("key").set_index("key")["name"].to_dict()
+
+    failed, outside = [], 0
+    for key, minutes in present.items():
+        end = cas_m if key in cas else close_m
+        expected = np.arange(open_m, end)
+        outside += int(((minutes < open_m) | (minutes >= end)).any())
+        missing = np.setdiff1d(expected, minutes)
+        real = [(s, e) for s, e in _minute_runs(missing.tolist()) if (e - s + 1) > a.candle_max_gap]
+        if real:
+            n = sum(e - s + 1 for s, e in real)
+            spans = ", ".join(_mm_hm(s) if s == e else f"{_mm_hm(s)}-{_mm_hm(e)}" for s, e in real[:6])
+            more = f" (+{len(real) - 6} more run(s))" if len(real) > 6 else ""
+            failed.append((n, name_of.get(key, key), spans + more, len(expected)))
+
+    absent = [s for s in expect if _norm_sym(s) not in present]
+    failed.sort(key=lambda t: (-t[0], t[1]))
+    ok = not failed and not absent and bool(present)
+
+    lines = [
+        f"{'PASS' if ok else 'FAIL'}: {Path(path).name} | day {day_label} | {len(present)} symbol(s) in file"
+        + (f" of {len(expect)} expected" if expect else "")
+        + f" | {len(failed)} with missing minutes | {len(absent)} absent | missing run > {a.candle_max_gap} min fails"
+    ]
+    if not present:
+        lines.append("  file has no rows for this day")
+    if absent:
+        lines.append(f"  ABSENT symbol(s): {', '.join(absent[:20])}" + (f" (+{len(absent) - 20} more)" if len(absent) > 20 else ""))
+    for n, name, spans, exp in failed:
+        lines.append(f"  {name}: {n}/{exp} minute(s) missing: {spans}")
+    if a.no_cas_list:
+        lines.append(f"  info: CAS symbol list unavailable — every symbol checked only up to {_mm_hm(cas_m - 1)}")
+    elif outside:
+        lines.append(f"  info: {outside} symbol(s) have candles outside session bounds (not a failure)")
+    return ok, lines
+
+
+# =====================================================================
 # Command line
 # =====================================================================
 def _parse_time(text):
@@ -553,6 +682,15 @@ def main(argv=None):
     ap.add_argument("--col", default="", help="timestamp column (default: auto)")
     ap.add_argument("--naive-tz", default="UTC", choices=["UTC", IST], help="timezone of tz-naive timestamps")
     ap.add_argument("--out-prefix", help="write <prefix>_summary.csv and <prefix>_gaps.csv")
+    ap.add_argument("--gaps-json", help="tick/depth files: write every REAL gap as JSON (date, from, to, seconds, "
+                                         "verdict, _s/_e = epoch seconds, inclusive) to this path — used by the "
+                                         "backfill to re-fetch ONLY those seconds from Postgres")
+    # 1m candle files (*_candle1m.parquet) are checked per MINUTE per symbol instead:
+    ap.add_argument("--cas-close", default="15:15", type=_parse_time, help="candle files: close for CAS symbols (default 15:15)")
+    ap.add_argument("--cas-symbols", default="", help="candle files: comma-separated symbols that close at --cas-close")
+    ap.add_argument("--no-cas-list", action="store_true", help="candle files: CAS list unavailable - check every symbol only up to --cas-close")
+    ap.add_argument("--expect-symbols", default="", help="candle files: comma-separated symbols that must be present")
+    ap.add_argument("--candle-max-gap", type=int, default=0, help="candle files: tolerate missing runs of <= N minutes (default 0 = strict)")
     a = ap.parse_args(argv)
 
     if a.open_t >= a.close_t:
@@ -565,6 +703,23 @@ def main(argv=None):
     if not files:
         print("No parquet files found.", file=sys.stderr)
         return 2
+
+    # Candle files take the per-minute path; everything else (ticks / depth)
+    # the original per-second one below, unchanged.
+    candle_files = [f for f in files if is_candle_file(f)]
+    files = [f for f in files if not is_candle_file(f)]
+    candle_ok, candle_error = True, False
+    for f in candle_files:
+        try:
+            ok, lines = verify_candle_file(f, a)
+        except Exception as exc:
+            print(f"ERROR: {f.name}: {exc}")
+            candle_error = True
+            continue
+        print("\n".join(lines))
+        candle_ok = candle_ok and ok
+    if not files:                                   # candle files only
+        return 2 if candle_error else (0 if candle_ok else 1)
 
     cfg = {
         "open_t": a.open_t, "close_t": a.close_t, "include_close": a.include_close,
@@ -610,11 +765,18 @@ def main(argv=None):
         if r["error"]:
             print(f"\n[{r['file']}] ERROR: {r['error']}")
 
+    if a.gaps_json:
+        import json
+        machine = [g for r in results.values() for g in r["gaps"]]
+        Path(a.gaps_json).write_text(json.dumps(machine, default=int))
+
     if a.out_prefix:
         sdf.to_csv(f"{a.out_prefix}_summary.csv", index=False)
         pd.DataFrame(all_gaps).to_csv(f"{a.out_prefix}_gaps.csv", index=False)
 
-    return 0 if all(r["status"] == "PASS" for r in results.values()) else 1
+    if candle_error:
+        return 2
+    return 0 if (candle_ok and all(r["status"] == "PASS" for r in results.values())) else 1
 
 
 if __name__ == "__main__":

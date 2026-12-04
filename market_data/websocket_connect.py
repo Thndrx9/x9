@@ -1,14 +1,34 @@
 import asyncio
 import json
+import os
+from datetime import timedelta
 from typing import Awaitable, Callable, List, Optional
 
 import websockets
 
 from market_data import connection_log
 from engine.event_bus import market_data_queue, depth_data_queue
-from engine.market_time import now_kolkata
+from engine.market_time import now_kolkata, is_market_open
 
 DEFAULT_WS_URL = "ws://127.0.0.1:8765"
+
+# During market hours, a connection with no market_data for this long is
+# treated as dead and rebuilt. The socket here goes to a LOCAL server, so
+# it stays open (and answers pings) even when that server's own upstream
+# broker feed has died — silence is the only symptom visible from here.
+STALE_TIMEOUT_SECS = int(os.getenv("WS_STALE_TIMEOUT_SECS", "30"))
+STALE_CHECK_SECS = 5
+
+
+def _log_connected(conn_log_dir: str, mode_label: str) -> bool:
+    """Log DAY_STARTED or RECONNECTED; True if it was a reconnect."""
+    now = now_kolkata()
+    is_reconnect = connection_log.has_event_today(
+        conn_log_dir, "DAY_STARTED", now, mode=mode_label
+    )
+    event = "RECONNECTED" if is_reconnect else "DAY_STARTED"
+    connection_log.log_event(conn_log_dir, event, now, mode=mode_label)
+    return is_reconnect
 
 
 async def websocket_client(
@@ -34,8 +54,8 @@ async def websocket_client(
 
     on_reconnect: optional async callback, called (fire-and-forget, not
     awaited here — so a slow heal never blocks the live feed) as
-    on_reconnect(mode_label, disconnect_dt, reconnect_dt) whenever this
-    connection comes back up after a REAL mid-session drop (never on the
+    on_reconnect(mode_label, disconnect_dt, reconnect_dt) whenever market
+    data resumes after a REAL mid-session drop or stall (never on the
     day's first connect — there's nothing to heal then, since nothing
     was ever missed).
 
@@ -53,8 +73,12 @@ async def websocket_client(
     mode_label = str(mode).strip().title()
     print(f"[WS] Connecting to {ws_url} | mode={mode_label}", flush=True)
 
-    last_disconnect_at = None  # set when DISCONNECTED fires below; used to
-                                # compute the exact healed window on reconnect
+    # Start of the current data gap: set on the first failure and kept
+    # across repeated failed attempts, cleared only once market data is
+    # actually flowing again (a successful connect alone proves nothing).
+    gap_started_at = None
+    # Wall-clock time of the last market_data packet on any connection.
+    last_data_at = None
 
     while True:
         try:
@@ -62,40 +86,10 @@ async def websocket_client(
                 await ws.send(json.dumps({"action": "authenticate", "api_key": api_key}))
                 print(f"[WS] Authentication sent | mode={mode_label}", flush=True)
 
-                if conn_log_dir:
-                    now = now_kolkata()
-                    is_reconnect = connection_log.has_event_today(
-                        conn_log_dir, "DAY_STARTED", now, mode=mode_label
-                    )
-                    event = "RECONNECTED" if is_reconnect else "DAY_STARTED"
-                    connection_log.log_event(conn_log_dir, event, now, mode=mode_label)
-
-                    if is_reconnect and on_reconnect is not None and last_disconnect_at is not None:
-                        # Fire-and-forget — the heal runs in the background
-                        # via asyncio.to_thread (see engine_runtime.py), the
-                        # live feed keeps flowing without waiting on it.
-                        #
-                        # Kept in `background_tasks` (and only removed once
-                        # actually done) specifically so engine_runtime.py's
-                        # shutdown sequence can find and wait for it. Before
-                        # this, the task from asyncio.create_task() here had
-                        # NO reference stored anywhere at all — shutdown had
-                        # zero way to even know it existed, let alone wait
-                        # for it, so a heal (and whatever candle-building/
-                        # backfill work it kicks off) could keep running
-                        # completely undetected well after "Shutdown
-                        # complete" was already printed. This is the
-                        # standard asyncio pattern for fire-and-forget tasks
-                        # (see the "Important" note in the asyncio.create_task
-                        # docs) — a bare asyncio.create_task() with nothing
-                        # holding a reference is only ever safe from garbage
-                        # collection by luck, and gives the caller no way to
-                        # ever find it again.
-                        heal_task = asyncio.create_task(on_reconnect(mode_label, last_disconnect_at, now))
-                        if background_tasks is not None:
-                            background_tasks.add(heal_task)
-                            heal_task.add_done_callback(background_tasks.discard)
-                    last_disconnect_at = None
+                # With a gap pending, RECONNECTED waits for the first data
+                # packet (see the read loop below).
+                if conn_log_dir and gap_started_at is None:
+                    _log_connected(conn_log_dir, mode_label)
 
                 for inst in instruments:
                     payload = {
@@ -142,33 +136,78 @@ async def websocket_client(
                             flush=True,
                         )
 
-                hb_task = asyncio.create_task(heartbeat())
+                stale = False
+
+                async def watchdog():
+                    nonlocal stale
+                    timeout = timedelta(seconds=STALE_TIMEOUT_SECS)
+                    while True:
+                        await asyncio.sleep(STALE_CHECK_SECS)
+                        now = now_kolkata()
+                        # The second check gives the feed a full timeout
+                        # after the open before silence counts.
+                        if not (is_market_open(now) and is_market_open(now - timeout)):
+                            continue
+                        if loop.time() - last_rx_at >= STALE_TIMEOUT_SECS:
+                            stale = True
+                            await ws.close()
+                            return
+
+                helpers = [
+                    asyncio.create_task(heartbeat()),
+                    asyncio.create_task(watchdog()),
+                ]
                 try:
                     async for message in ws:
-                        last_rx_at = loop.time()
                         try:
                             data = json.loads(message)
                         except json.JSONDecodeError:
                             continue
 
                         if data.get("type") == "market_data":
+                            # Only market data counts as "alive" — acks and
+                            # other control messages don't.
+                            last_rx_at = loop.time()
+                            last_data_at = now_kolkata()
+
+                            if gap_started_at is not None:
+                                if conn_log_dir:
+                                    is_reconnect = _log_connected(conn_log_dir, mode_label)
+                                    if is_reconnect and on_reconnect is not None:
+                                        # Fire-and-forget so the heal never
+                                        # blocks the live feed. The reference
+                                        # kept in background_tasks lets
+                                        # shutdown find and wait for it.
+                                        heal_task = asyncio.create_task(
+                                            on_reconnect(mode_label, gap_started_at, last_data_at)
+                                        )
+                                        if background_tasks is not None:
+                                            background_tasks.add(heal_task)
+                                            heal_task.add_done_callback(background_tasks.discard)
+                                print(f"[WS] Data flowing again | mode={mode_label}", flush=True)
+                                gap_started_at = None
+
                             data["_subscription_mode"] = mode_label
                             await target_queue.put(data)
                         elif data.get("status") == "error":
                             # A mid-session error — e.g. the broker session
                             # was invalidated after we'd already
                             # authenticated — is a real fault. Raising
-                            # instead of just printing routes us into the
-                            # except-Exception block below, which logs
-                            # DISCONNECTED and retries in 2s, instead of
-                            # leaving a socket open that looks "connected"
-                            # while receiving nothing useful.
+                            # routes us into the except-Exception block
+                            # below, which logs DISCONNECTED and retries.
                             raise RuntimeError(
                                 f"server error message | mode={mode_label} data={data}"
                             )
                 finally:
-                    hb_task.cancel()
-                    await asyncio.gather(hb_task, return_exceptions=True)
+                    for t in helpers:
+                        t.cancel()
+                    await asyncio.gather(*helpers, return_exceptions=True)
+
+                # A clean server-side close ends the loop without raising;
+                # treat it like any other drop.
+                if stale:
+                    raise RuntimeError(f"no market data for {STALE_TIMEOUT_SECS}s")
+                raise RuntimeError("connection closed by server")
         except asyncio.CancelledError:
             if conn_log_dir:
                 connection_log.log_event(
@@ -177,12 +216,19 @@ async def websocket_client(
                 )
             raise
         except Exception as exc:
-            if conn_log_dir:
-                last_disconnect_at = now_kolkata()
-                connection_log.log_event(
-                    conn_log_dir, "DISCONNECTED", last_disconnect_at,
-                    mode=mode_label, note=str(exc),
-                )
+            if gap_started_at is None:
+                now = now_kolkata()
+                # The gap began at the last packet received, not when the
+                # failure was noticed (ignore a previous day's packet).
+                if last_data_at is not None and last_data_at.date() == now.date():
+                    gap_started_at = last_data_at
+                else:
+                    gap_started_at = now
+                if conn_log_dir:
+                    connection_log.log_event(
+                        conn_log_dir, "DISCONNECTED", gap_started_at,
+                        mode=mode_label, note=str(exc),
+                    )
             print(f"[WS][ERROR] mode={mode_label} {exc}. Reconnecting in 2s...", flush=True)
             await asyncio.sleep(2)
 
