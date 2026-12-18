@@ -16,15 +16,15 @@ from engine.market_time import (
     tz_kolkata, MARKET_OPEN, MARKET_CLOSE, is_trading_day, now_kolkata,
     is_market_open, trading_day_n_back,
 )
-from storage.tick_writer import DEPTH_LEVEL_COLUMNS, QUOTE_EXTRA_COLUMNS, Candle1mCache
+from storage.tick_writer import DEPTH_LEVEL_COLUMNS, QUOTE_EXTRA_COLUMNS, Candle1mCache, _safe_symbol, _conn_params
 from candles.gap_detector import (
     GapDetector,
     is_market_hours_weekday_vectorized,
-    MARKET_CLOSE_SECS,
-    CAS_CONTINUOUS_CLOSE_SECS,
+    continuous_close_secs,
 )
 from backfill.tick_gap_detector import TickGapDetector
 from backfill.archive_sync import ArchiveSync, ArchiveLoaderMixin
+from backfill.backfill_report import BackfillReport
 from engine.fo_symbols import get_fo_underlyings
 
 load_dotenv()
@@ -239,6 +239,11 @@ class BackfillManager(ArchiveLoaderMixin):
         # cache; this is what tells it a range is actually missing.
         self.tick_gaps   = TickGapDetector()
         self._archive    = ArchiveSync()   # completed-day Parquet bulk loader — see archive_sync.py
+        # This run's own record of what it fetched/wrote and where (see
+        # backfill_report.py). Written to reports/backfill_report.json; read by
+        # data_verifier.py, which checks the stored data against it. Every method
+        # swallows its own errors — recording can never break a backfill.
+        self.report      = BackfillReport()
         # Tier-2 pre-aggregated 1-minute candle cache (candle1m_<symbol>)
         # — see sync_1m_candle_cache()'s docstring for the two-tier
         # raw-ticks-vs-aggregated-candles design this feeds into.
@@ -592,6 +597,38 @@ class BackfillManager(ArchiveLoaderMixin):
             flush=True,
         )
 
+        # Start this run's report (written immediately, marked unfinished, so a run
+        # that dies half way can't be mistaken for a complete one).
+        try:
+            _pg = _conn_params()
+            _today = now.date()
+            self.report.begin(
+                now, mode, symbols,
+                windows={
+                    "today": _today.isoformat(),
+                    "today_in_session": bool(is_trading_day(_today) and now.time() >= dtime(9, 15)),
+                    "tier1_day": tier1_start.date().isoformat(),
+                    "depth_day": self._compute_depth_lookback_start(now).date().isoformat(),
+                    "candle_start_day": start_ts.date().isoformat(),
+                    "previous_trading_day": self._previous_trading_day(_today).isoformat(),
+                },
+                retention={
+                    "ticks_before_ms": int(tier1_start.timestamp() * 1000),
+                    "candle1m_before_ms": self._candle1m_retention_cutoff_ms(now),
+                    "history_before_ms": self._history_candle_retention_cutoff_ms(now),
+                    "daily_before_ms": self._daily_retention_cutoff_ms(),
+                },
+                archive_dir=getattr(self._archive, "local_dir", ""),
+                db=f"{_pg['host']}:{_pg['port']}/{_pg['dbname']}",
+                config={
+                    "timeframes": [tf for tf, _ in self.timeframes],
+                    "min_candles": self.min_candles,
+                    "session_minutes": SESSION_MINUTES,
+                },
+            )
+        except Exception as exc:
+            print(f"[BACKFILL][REPORT][WARN] could not start backfill report: {exc}", flush=True)
+
         timer = _PhaseTimer()
 
         existing_tables = self._existing_tables_or_empty(
@@ -780,6 +817,7 @@ class BackfillManager(ArchiveLoaderMixin):
                 pass
 
         timer.summary()
+        self.report.finish(fo_underlyings=self._fo_underlyings, phases=timer.rows)
         print("[BACKFILL] Completed (low-memory path)", flush=True)
 
     # ─────────────────────────────────────────────
@@ -1056,6 +1094,7 @@ class BackfillManager(ArchiveLoaderMixin):
             f"symbol(s), {seeded_snapshots} snapshot(s) ({window_secs // 60:.0f} min window)",
             flush=True,
         )
+        self.report.depth_ram(seeded_symbols, seeded_snapshots, window_secs)
 
     # ─────────────────────────────────────────────
     # Mid-session auto-heal — triggered by websocket_connect.py right
@@ -1766,6 +1805,7 @@ class BackfillManager(ArchiveLoaderMixin):
                 # downstream can't affect `out[symbol]` above.
                 if self.tick_writer is not None:
                     self.tick_writer.enqueue_backfill_rows(symbol, g)
+                    self.report.frame("quote", symbol, f"quote_{_safe_symbol(symbol)}_backfill", g, "main_db")
 
         if skipped_no_table:
             preview = ", ".join(skipped_no_table[:10])
@@ -1967,6 +2007,7 @@ class BackfillManager(ArchiveLoaderMixin):
                 # concern here either way.
                 if self.tick_writer is not None:
                     self.tick_writer.enqueue_backfill_rows(symbol, g, kind="depth")
+                    self.report.frame("depth", symbol, f"depth_{_safe_symbol(symbol)}_backfill", g, "main_db")
 
                 # Only ever accumulate timestamps in `out`, NOT the full
                 # depth payload — the only caller (the phantom-row check
@@ -2144,6 +2185,7 @@ class BackfillManager(ArchiveLoaderMixin):
                 # and `out[symbol] = g` are unaffected either way.
                 if self.history_store is not None:
                     self.history_store.save_candles(symbol, g)
+                    self.report.frame("history_candles", symbol, f"candles_1m_{_safe_symbol(symbol)}", g, "history_db")
 
                 g["timestamp"] = pd.to_datetime(g["timestamp"], unit="ms", utc=True).dt.tz_convert(tz_kolkata)
                 out[symbol] = g
@@ -2643,6 +2685,7 @@ class BackfillManager(ArchiveLoaderMixin):
                         )
                         local_conn.commit()
                         total_gap_rows_filled += len(rows)
+                        self.report.frame("daily", symbol, table, [_r[0] for _r in rows], "history_db_gapfill")
                         _wanted = set(missing_dates)
                         for _ts, _ing, _rj in rows:
                             _d = datetime.fromtimestamp(_ts / 1000.0, tz_kolkata).date()
@@ -2721,6 +2764,7 @@ class BackfillManager(ArchiveLoaderMixin):
                     )
                     local_conn.commit()
                     total_rows_fetched    += len(rows)
+                    self.report.frame("daily", symbol, table, [_r[0] for _r in rows], "history_db")
                     total_symbols_written += 1
 
                 self._progress("Fetching daily candles", i, len(tables_by_symbol))
@@ -2947,13 +2991,14 @@ class BackfillManager(ArchiveLoaderMixin):
         the WHERE clause (candles are aligned to the 9:15 open).
 
         Also caps the OTHER end of the day at this symbol's
-        continuous-trading close — 15:15 for F&O/CAS-eligible symbols
-        (self._fo_underlyings, refreshed once per sync_1m_candle_cache()
-        run), 15:30 otherwise — matching
-        is_before_continuous_close_vectorized()'s filter in the local
-        pandas path. See that function's docstring and fo_symbols.py's
-        module docstring for why F&O stocks need a different cutoff
-        since NSE's Closing Auction Session (CAS) launched.
+        continuous-trading close for THIS day, from
+        gap_detector.continuous_close_secs(): 15:15 for F&O/CAS-eligible
+        symbols (self._fo_underlyings, refreshed once per
+        sync_1m_candle_cache() run) on days before CAS_V2_START
+        (2026-12-07), 15:30 for everyone otherwise. day_start_ms is the
+        IST midnight of a single day, so one cutoff applies per call.
+        See gap_detector.py and fo_symbols.py for why F&O stocks used a
+        different cutoff under NSE's original Closing Auction Session.
 
         Returns an empty DataFrame (columns: timestamp/open/high/low/
         close/volume) on any failure or if the main db has no rows for
@@ -2966,11 +3011,9 @@ class BackfillManager(ArchiveLoaderMixin):
 
         safe_sym = "".join(c for c in symbol if c.isalnum() or c == "_")
         table = f"quote_{safe_sym}".lower()
-        continuous_close_secs = (
-            CAS_CONTINUOUS_CLOSE_SECS if symbol.upper() in self._fo_underlyings
-            else MARKET_CLOSE_SECS
-        )
-        continuous_close_offset_ms = continuous_close_secs * 1000
+        candle_day = datetime.fromtimestamp(day_start_ms / 1000, tz=tz_kolkata).date()
+        close_secs = continuous_close_secs(candle_day, symbol.upper() in self._fo_underlyings)
+        continuous_close_offset_ms = close_secs * 1000
 
         try:
             cur = self.conn.cursor()
@@ -3164,6 +3207,49 @@ class BackfillManager(ArchiveLoaderMixin):
             return  # backend too old / doesn't support the bulk path
         self.history_store.delete_before_bulk(symbols, cutoff_ms)
 
+    def _api_fill_candle1m(self, symbol: str, day, candles: pd.DataFrame) -> None:
+        """Candles of a PREVIOUS day that were built from Postgres (the day's Parquet was missing,
+        unreadable or failed) and were just saved into candle1m_<symbol>: if any minute of the
+        session has no candle, fetch exactly those minutes from the OpenAlgo history API and
+        upsert them into the same table. Minutes the Parquet repair already asked the API for
+        are not asked again. Never raises into the backfill."""
+        try:
+            from backfill.candle_history_fill import fill_enabled, max_missing_per_symbol_day, hhmm
+            if not fill_enabled() or candles is None or candles.empty:
+                return
+            close_secs = continuous_close_secs(day, symbol.upper() in self._fo_underlyings)
+            expected = set(range(33_300 // 60, close_secs // 60))
+            have = set((((candles["timestamp"].astype("int64") + 19_800_000) // 60_000) % 1440).tolist())
+            tried = self._candle_api_tried().get((day, symbol), set())
+            missing = sorted(expected - have - tried)
+            if not missing:
+                return
+            table = f"candle1m_{_safe_symbol(symbol)}"
+            cap = max_missing_per_symbol_day()
+            if len(missing) > cap:
+                print(f"[BACKFILL][CANDLE-FILL] {symbol} {day}: {len(missing)} minutes missing (> {cap}) — "
+                      f"too many to patch, left as is", flush=True)
+                return
+            filler = self._get_candle_filler()
+            if not filler.available():
+                return
+            res = filler.fill(symbol, day, missing)
+            if not res.rows.empty:
+                self.candle1m_store.save_candles(symbol, res.rows)
+                self.report.frame("candle1m", symbol, table, res.rows, "openalgo_api")
+            self.report.repair("postgres", day, symbol, table, wanted=res.wanted, fetched=res.fetched,
+                               api_empty=res.api_empty, unresolved=res.unresolved, attempts=res.attempts,
+                               error=res.error)
+            bits = [f"{len(res.fetched)} fetched"]
+            if res.api_empty:
+                bits.append(f"{len(res.api_empty)} not at OpenAlgo either ({', '.join(hhmm(m) for m in res.api_empty[:3])})")
+            if res.unresolved:
+                bits.append(f"{len(res.unresolved)} unresolved ({res.error})")
+            print(f"[BACKFILL][CANDLE-FILL] {symbol} {day}: {len(missing)} minute(s) missing in Postgres candles — "
+                  + ", ".join(bits) + f" [{res.attempts} attempt(s)]", flush=True)
+        except Exception as exc:
+            print(f"[BACKFILL][CANDLE-FILL][WARN] {symbol} {day}: {exc}", flush=True)
+
     def sync_1m_candle_cache(self, symbols, lookback_start: datetime, now: datetime, chunk_size: int = 20):
         """
         Daily rollover into Tier 2 (candle1m_<symbol>) — see the block
@@ -3240,14 +3326,11 @@ class BackfillManager(ArchiveLoaderMixin):
                 return None
             df = df[(df["timestamp"] >= day_start_ms) & (df["timestamp"] <= day_end_ms)]
             # Same session bounds as every other candle path: from 09:15,
-            # and up to this symbol's continuous-trading close — 15:15 for
-            # F&O/CAS-eligible symbols (their closing-auction minutes are
-            # not candles), 15:30 otherwise. See
-            # _build_1m_candles_from_main_db_ticks() / fo_symbols.py.
-            close_secs = (
-                CAS_CONTINUOUS_CLOSE_SECS if symbol.upper() in self._fo_underlyings
-                else MARKET_CLOSE_SECS
-            )
+            # and up to this symbol's continuous-trading close FOR THIS
+            # DAY (auction minutes are not candles) — 15:15 for F&O/CAS
+            # symbols before CAS_V2_START (2026-12-07), 15:30 otherwise.
+            # See continuous_close_secs() in gap_detector.py.
+            close_secs = continuous_close_secs(day, symbol.upper() in self._fo_underlyings)
             secs = ((df["timestamp"] + 19_800_000) // 1000) % 86400     # IST seconds since midnight
             df = df[(secs >= 33_300) & (secs < close_secs)]
             return None if df.empty else df
@@ -3280,6 +3363,7 @@ class BackfillManager(ArchiveLoaderMixin):
                     pq_candles = _parquet_candles(day, symbol, day_start_ms, day_end_ms)
                     if pq_candles is not None:
                         self.candle1m_store.save_candles(symbol, pq_candles)
+                        self.report.frame("candle1m", symbol, f"candle1m_{_safe_symbol(symbol)}", pq_candles, "parquet")
                         parquet_hits["rows"] += len(pq_candles)
                         parquet_hits["symbol_days"] += 1
                         continue
@@ -3290,6 +3374,8 @@ class BackfillManager(ArchiveLoaderMixin):
                     candles = self._fetch_1m_candles_from_main_db(symbol, day_start_ms, day_end_ms)
                     if not candles.empty:
                         self.candle1m_store.save_candles(symbol, candles)
+                        self.report.frame("candle1m", symbol, f"candle1m_{_safe_symbol(symbol)}", candles, "main_db")
+                        self._api_fill_candle1m(symbol, day, candles)
                     else:
                         # Neither path produced this day — don't prune
                         # ANYTHING for this symbol this run (better to

@@ -500,6 +500,9 @@ class ArchiveLoaderMixin:
                 if kind == "depth":
                     g = g.drop(columns=["ist_ts"])   # depth path never carried it
                 self.tick_writer.enqueue_backfill_rows(symbol, g.reset_index(drop=True), kind=kind)
+                _rep = getattr(self, "report", None)
+                if _rep is not None:
+                    _rep.frame(kind, symbol, f"{kind}_{_safe_symbol(symbol)}_backfill", g, "parquet_load")
                 loaded += 1
                 rows_total += len(g)
             del frames
@@ -596,9 +599,11 @@ class ArchiveLoaderMixin:
                 continue
             if path is None:
                 print(f"[BACKFILL][ARCHIVE][WARN] no {kind} archive for {day}", flush=True)
+                self._report_archive(kind, day, path="", fetched="missing", covered=False)
                 continue
             verify_jobs.append((kind, day, path))
             fresh = kind in getattr(self._archive, "last_transferred", set())
+            self._report_archive(kind, day, path=path, fetched="downloaded" if fresh else "cached")
             print(f"[BACKFILL][ARCHIVE] {kind} {day}: "
                   + ("downloaded (new/changed on server)" if fresh else "already cached locally — unchanged on server, not re-downloaded"),
                   flush=True)
@@ -658,12 +663,24 @@ class ArchiveLoaderMixin:
             except Exception as exc:
                 print(f"[ARCHIVE][PATCH][WARN] {kind} {day}: gap patch failed ({exc}) — whole day from Postgres", flush=True)
 
+        _passed = set(passed)
+        for (_k, _d) in paths:
+            _gl = getattr(self, "_archive_gaps", {}).get((_k, _d)) or []
+            self._report_archive(_k, _d, verify="PASS" if (_k, _d) in _passed else "FAIL",
+                                 covered=(_k, _d) in self._archive_verified, gaps=len(_gl))
+
         covered = sorted(f"{k} {d}" for k, d in self._archive_verified)
         print(
             "[BACKFILL][ARCHIVE] covered by verified Parquet (no Postgres fetch): "
             + (", ".join(covered) if covered else "none — Postgres supplies everything"),
             flush=True,
         )
+
+    def _report_archive(self, kind, day, **fields):
+        """Record one parquet file in the backfill report (never raises)."""
+        rep = getattr(self, "report", None)
+        if rep is not None:
+            rep.archive(kind, day, **fields)
 
     def _patch_archive_gaps(self, kind, day, gaps, symbols) -> bool:
         """A tick/depth parquet failed verification only because of gap
@@ -727,6 +744,113 @@ class ArchiveLoaderMixin:
             flush=True,
         )
         return True
+
+    # ── OpenAlgo candle repair ────────────────────────────────────────────
+    def _get_candle_filler(self):
+        """One CandleFiller per backfill run (client, retry budget and circuit breaker are shared)."""
+        f = getattr(self, "_candle_filler", None)
+        if f is None:
+            from backfill.candle_history_fill import CandleFiller
+            f = self._candle_filler = CandleFiller()
+            if not f.available():
+                print(f"[CANDLE-FILL] OpenAlgo candle repair unavailable: {f.reason}", flush=True)
+        return f
+
+    def _candle_api_tried(self):
+        """{(day, app symbol): minutes the API already could not supply this run} — the Postgres
+        path never asks again for those."""
+        t = getattr(self, "_candle_api_tried_map", None)
+        if t is None:
+            t = self._candle_api_tried_map = {}
+        return t
+
+    def _repair_candle_parquet(self, day, path, symbols, missing_file, accept_file) -> bool:
+        """A candle Parquet failed only because some symbols lack some minutes: fetch exactly
+        those minutes from the OpenAlgo history API, add them to the file (zstd, atomic) and
+        note the minutes the API also lacks — accepted for THIS startup only (the list is deleted
+        at the next startup, which asks the API again). Returns True when the file or the accepted-empty
+        list changed (the caller then verifies again)."""
+        import json
+        from backfill.candle_history_fill import fill_enabled, max_missing_per_symbol_day, hhmm
+        from backfill.parquet_writer import append_candles
+
+        if not fill_enabled():
+            return False
+        try:
+            with open(missing_file, encoding="utf-8") as fh:
+                miss = json.load(fh)
+        except Exception:
+            return False                                   # verifier gave no machine-readable list
+        missing, absent = miss.get("missing") or {}, miss.get("absent") or []
+        if absent:
+            print(f"[ARCHIVE][REPAIR] candle1m {day}: {len(absent)} symbol(s) absent from the file — "
+                  f"file is too incomplete to patch, Postgres will supply it", flush=True)
+            return False
+        if not missing:
+            return False
+
+        filler = self._get_candle_filler()
+        if not filler.available():
+            print(f"[ARCHIVE][REPAIR] candle1m {day}: API fill not available ({filler.reason or 'API unreachable'})", flush=True)
+            return False
+
+        norm = lambda x: "".join(ch for ch in str(x) if ch.isalnum()).upper()
+        app_of = {norm(s["symbol"]): s["symbol"] for s in (symbols or [])}
+        cap = max_missing_per_symbol_day()
+        rep = getattr(self, "report", None)
+        print(f"[ARCHIVE][REPAIR] candle1m {day}: {len(missing)} symbol(s) with missing minutes — asking OpenAlgo history", flush=True)
+
+        known = {}
+        try:
+            with open(accept_file, encoding="utf-8") as fh:
+                known = json.load(fh)
+        except Exception:
+            pass
+        frames, new_empty, outcomes = [], {}, []
+        for name, minutes in sorted(missing.items()):
+            if len(minutes) > cap:
+                print(f"[ARCHIVE][REPAIR] {name}: {len(minutes)} minutes missing (> {cap}) — too many, left to Postgres", flush=True)
+                continue
+            app_name = app_of.get(norm(name), name)
+            res = filler.fill(app_name, day, minutes)
+            outcomes.append((name, res))
+            self._candle_api_tried()[(day, app_name)] = set(res.api_empty) | set(res.unresolved)
+            if not res.rows.empty:
+                f = res.rows.copy()
+                f.insert(0, "symbol", name)
+                frames.append(f)
+            if res.api_empty:
+                new_empty[name] = res.api_empty
+
+        rewritten = False
+        if frames:
+            out = append_candles(path, pd.concat(frames, ignore_index=True))
+            rewritten = out["added"] > 0
+            print(f"[ARCHIVE][REPAIR] candle1m {day}: {out['added']} candle(s) added from OpenAlgo, "
+                  f"file rewritten (zstd), {out['total']} rows", flush=True)
+        accept_changed = False
+        if new_empty:
+            for name, mins in new_empty.items():
+                merged = sorted({int(m) for m in known.get(name, [])} | {int(m) for m in mins})
+                accept_changed = accept_changed or merged != known.get(name)
+                known[name] = merged
+            tmp = accept_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(known, fh)
+            os.replace(tmp, accept_file)
+            shown = "; ".join(f"{n} {', '.join(hhmm(m) for m in ms[:3])}" for n, ms in list(new_empty.items())[:6])
+            print(f"[ARCHIVE][REPAIR] candle1m {day}: OpenAlgo has no candle either for {shown} — accepted as API-confirmed-empty", flush=True)
+        for name, res in outcomes:
+            if res.unresolved:
+                print(f"[ARCHIVE][REPAIR][WARN] {name}: {len(res.unresolved)} minute(s) could not be fetched "
+                      f"after {res.attempts} attempt(s): {res.error}", flush=True)
+            if rep is not None:
+                rep.repair("parquet", day, name, str(path), wanted=res.wanted, fetched=res.fetched,
+                           api_empty=sorted({int(m) for m in known.get(name, [])} | set(res.api_empty)), unresolved=res.unresolved, attempts=res.attempts,
+                           error=res.error, rewritten=bool(res.fetched) and rewritten)
+        if rep is not None and rewritten:
+            self._report_archive("candle1m", day, repaired=sum(len(r.fetched) for _, r in outcomes))
+        return rewritten or accept_changed
 
     def _archive_day_verified(self, kind, day) -> bool:
         """True if `kind`'s Parquet file for `day` was downloaded AND verified
@@ -839,8 +963,10 @@ class ArchiveLoaderMixin:
 
         # parquet_verify.py checks candle files (*_candle1m.parquet) per
         # MINUTE per symbol (every expected symbol must have a candle for
-        # every minute 09:15..15:29, or ..15:14 for 15:15-CAS symbols) and
-        # ticks/depth per SECOND — it picks the mode from the file name.
+        # every minute 09:15..15:29; for days before the revised CAS of
+        # 2026-12-07 only, ..15:14 for 15:15-CAS symbols — the script picks
+        # the rule from the file's date) and ticks/depth per SECOND — it
+        # picks the mode from the file name.
         candle_gap = os.getenv("ARCHIVE_VERIFY_CANDLE_MAX_GAP", "0").strip() or "0"
         cas_csv = expect_csv = ""
         if any(k == "candle1m" for k, _, _ in verify_jobs):
@@ -851,8 +977,22 @@ class ArchiveLoaderMixin:
             expect_csv = ",".join(s["symbol"] for s in (symbols or []))
 
         for kind, day, path in verify_jobs:
+            missing_file = accept_file = None
             if kind == "candle1m":
-                cmd = nice + [sys.executable, script, str(path), "--candle-max-gap", candle_gap]
+                missing_file = os.path.splitext(str(path))[0] + "_missing.json"
+                accept_file = os.path.splitext(str(path))[0] + "_apiempty.json"
+                try:
+                    if os.path.exists(missing_file):
+                        os.remove(missing_file)
+                except OSError:
+                    pass
+                try:                         # never carry API-empty answers over from an earlier startup:
+                    if os.path.exists(accept_file):      # every startup asks OpenAlgo again
+                        os.remove(accept_file)
+                except OSError:
+                    pass
+                cmd = nice + [sys.executable, script, str(path), "--candle-max-gap", candle_gap,
+                              "--candle-missing-json", missing_file, "--candle-accept-json", accept_file]
                 if cas_csv:
                     cmd += ["--cas-symbols", cas_csv]
                 else:
@@ -879,6 +1019,22 @@ class ArchiveLoaderMixin:
             except Exception as exc:
                 print(f"[ARCHIVE][VERIFY][WARN] {kind} {day}: could not run verifier ({exc})", flush=True)
                 continue
+
+            if kind == "candle1m" and proc.returncode == 1:
+                # Some minutes have no candle: ask the OpenAlgo history API for just those,
+                # rewrite the Parquet (zstd) and verify again. Never blocks the backfill on failure.
+                try:
+                    changed = self._repair_candle_parquet(day, path, symbols, missing_file, accept_file)
+                except Exception as exc:
+                    changed = False
+                    print(f"[ARCHIVE][REPAIR][WARN] candle1m {day}: repair failed ({exc}) — file stays as downloaded", flush=True)
+                if changed:
+                    print(f"[ARCHIVE][REPAIR] candle1m {day}: verifying the repaired file again", flush=True)
+                    try:
+                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                    except Exception as exc:
+                        print(f"[ARCHIVE][REPAIR][WARN] candle1m {day}: re-verify could not run ({exc})", flush=True)
+                        continue
 
             out = ((proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")).strip()
             report = os.path.splitext(str(path))[0] + "_verify.txt"

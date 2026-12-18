@@ -76,6 +76,21 @@ class OHLCCollector:
         self._backfilled       = True
         self.backfill_complete = True
 
+        # Post-backfill data check: the backfill has just written its own report
+        # (reports/backfill_report.json: what it fetched, wrote and where); the
+        # verifier reads that report and checks the stored data (Parquet archive +
+        # local Postgres + depth RAM) against it. Own thread + own DB connection; can't
+        # affect live data. Disable with DATA_VERIFIER=0. See data_verifier.py.
+        try:
+            from data_verifier import start_data_verifier_thread
+            start_data_verifier_thread(
+                backfill.report.path,
+                tick_writer=self.tick_writer,
+                depth_store=getattr(backfill, "depth_store", None),
+            )
+        except Exception as exc:
+            print(f"[VERIFIER][WARN] could not start data verifier: {exc}", flush=True)
+
     async def ensure_backfill_async(self, symbols):
         await asyncio.to_thread(self.ensure_backfill, symbols)
 

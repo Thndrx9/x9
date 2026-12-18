@@ -2,7 +2,7 @@
 
 import numpy as np
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from engine.market_time import tz_kolkata, MARKET_OPEN, MARKET_CLOSE, is_trading_day
 
 # 9:15:00 in seconds from midnight
@@ -10,11 +10,40 @@ MARKET_OPEN_SECS = MARKET_OPEN.hour * 3600 + MARKET_OPEN.minute * 60  # 33300
 # 15:30:00 in seconds from midnight
 MARKET_CLOSE_SECS = MARKET_CLOSE.hour * 3600 + MARKET_CLOSE.minute * 60  # 55800
 # 15:15:00 in seconds from midnight — continuous-trading close for
-# F&O-eligible stocks under NSE's Closing Auction Session (CAS, live
-# since August 3, 2026). Non-F&O stocks still use MARKET_CLOSE_SECS
-# (15:30). See is_before_continuous_close_vectorized()'s docstring and
-# fo_symbols.py's module docstring.
+# F&O-eligible stocks under NSE's ORIGINAL Closing Auction Session (CAS,
+# live from August 3, 2026 through December 4, 2026: continuous trading
+# to 15:15, auction 15:15-15:35). Non-F&O stocks always used
+# MARKET_CLOSE_SECS (15:30). This constant is only valid for days BEFORE
+# CAS_V2_START — use continuous_close_secs(day, is_cas_symbol) rather
+# than choosing between the two constants directly.
 CAS_CONTINUOUS_CLOSE_SECS = 15 * 3600 + 15 * 60  # 54900
+
+# First trading day of the revised CAS (NSE "CAS 2.0", effective Monday
+# December 7, 2026): ALL stocks, CAS-eligible ones included, trade
+# continuously until 15:30; the closing auction then runs 15:30-15:40
+# (matching 15:40-15:45). From this day on there is no per-symbol
+# difference in the continuous-trading close.
+CAS_V2_START = date(2026, 12, 7)
+
+
+def continuous_close_secs(day, is_cas_symbol: bool) -> int:
+    """
+    Continuous-trading close, in seconds since IST midnight, for one
+    symbol on one trading day.
+
+        day < CAS_V2_START and is_cas_symbol  -> 15:15 (54900)
+        otherwise                             -> 15:30 (55800)
+
+    `day` is the IST calendar date the candles belong to (a date, or a
+    datetime / pandas Timestamp, whose .date() is used). It must be the
+    date of the DATA being checked or built — never today's date — so a
+    pre-Dec-7 archive file keeps being verified against the old rule.
+    """
+    if isinstance(day, datetime):
+        day = day.date()
+    if is_cas_symbol and day < CAS_V2_START:
+        return CAS_CONTINUOUS_CLOSE_SECS
+    return MARKET_CLOSE_SECS
 
 _CANDLE_COLUMNS = ["timestamp", "open", "high", "low", "close", "volume"]
 
@@ -134,18 +163,16 @@ def is_before_continuous_close_vectorized(ist_ts: pd.Series, close_secs: int) ->
     constant — continuous-trading close isn't the same for every
     symbol any more.
 
-    Since NSE's Closing Auction Session (CAS, live from August 3,
-    2026) started, F&O-eligible stocks stop continuous trading at
-    15:15 while every other stock continues to 15:30 as before — see
-    fo_symbols.py's module docstring and
-    https://www.nseindia.com/static/products-services/closing-auction-session.
-    A CAS-eligible stock's 15:15-15:35 auction produces one single
-    closing print, not continuous per-minute trading, so building a
-    normal OHLC candle from ticks in that window would misrepresent
-    it. Callers building candles for an F&O symbol should pass 15:15's
-    seconds-of-day (54900); everyone else passes 15:30's (55800), or
-    simply doesn't filter at all if the cutoff doesn't matter for
-    their use case.
+    From August 3, 2026 through December 4, 2026, F&O-eligible stocks
+    stopped continuous trading at 15:15 (auction 15:15-15:35) while
+    every other stock continued to 15:30. From December 7, 2026 (CAS
+    2.0) every stock trades continuously until 15:30 and the 10-minute
+    auction runs 15:30-15:40 — see CAS_V2_START and
+    continuous_close_secs(), which picks the right cutoff for a given
+    symbol and day; callers should pass its result as close_secs. The
+    auction produces one single closing print, not continuous per-minute
+    trading, so building a normal OHLC candle from ticks in that window
+    would misrepresent it.
 
     NaT rows are explicitly forced to False (excluded), matching
     is_at_or_after_market_open_vectorized()'s NaT handling.

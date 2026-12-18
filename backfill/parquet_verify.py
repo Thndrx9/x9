@@ -16,9 +16,12 @@ Exit code: 0 = every file passed, 1 = some file failed / errored (handy for cron
 
 1m CANDLE files (<DD-MM-YYYY>_candle1m.parquet, recognised by name) are checked per MINUTE
 per SYMBOL instead of per second: every expected symbol needs a candle for every minute
-09:15..15:29 (09:15..15:14 for the 15:15-CAS symbols in --cas-symbols); --expect-symbols
-fails a symbol absent from the file; --candle-max-gap tolerates short runs (default strict);
---no-cas-list checks every symbol only up to --cas-close when the CAS list is unavailable.
+09:15..15:29. The cutoff depends on the FILE'S DAY: from --cas-v2-start (default 2026-12-07,
+NSE's revised CAS) every symbol is expected through 15:29 and --cas-symbols / --cas-close /
+--no-cas-list are ignored; for earlier days (original CAS, Aug 3 - Dec 4) the 15:15-CAS symbols
+in --cas-symbols stop at 09:15..15:14. --expect-symbols fails a symbol absent from the file;
+--candle-max-gap tolerates short runs (default strict); on pre-Dec-7 days --no-cas-list
+checks every symbol only up to --cas-close when the CAS list is unavailable.
 
     uv run parquet_verify.py 26-11-2026_candle1m.parquet --cas-symbols RELIANCE,TCS --expect-symbols RELIANCE,TCS,INFY
 
@@ -45,6 +48,8 @@ HOW IT WORKS
      Saturdays/Sundays are skipped (--no-skip-weekends to include them).
 """
 import argparse
+import json
+import os
 import re
 import sys
 
@@ -557,16 +562,44 @@ def _minute_runs(sorted_minutes):
     return [(a, b) for a, b in out]
 
 
+def _load_accept(path):
+    """{normalised symbol: np.array(minute of day)} from the API-confirmed-empty file, or {}."""
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return {_norm_sym(k): np.array(sorted({int(m) for m in v}), dtype="int64") for k, v in raw.items() if v}
+    except Exception:
+        return {}
+
+
+def _write_missing_json(path, day_date, missing, absent):
+    """Machine-readable list of what is still missing (the backfill's repair reads it)."""
+    if not path:
+        return
+    try:
+        tmp = f"{path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"day": str(day_date), "missing": missing, "absent": list(absent)}, fh)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 def verify_candle_file(path, a):
     """
     Does this candle file have a candle for EVERY MINUTE of market hours, for
     EVERY symbol?  Expected minutes per symbol: --open .. --close-1 (09:15..15:29
-    = 375 candles); symbols in --cas-symbols stop earlier (--cas-close, 15:15:
-    09:15..15:14 = 360 candles). A run of missing minutes <= --candle-max-gap
-    (default 0 = strict) is tolerated. With --expect-symbols a symbol absent
-    from the file fails. Candles outside the session bounds are only counted
-    (info line), never a failure. --no-cas-list (CAS list unavailable) checks
-    every symbol only up to --cas-close instead of guessing.
+    = 375 candles). For days BEFORE --cas-v2-start (2026-12-07, original CAS),
+    symbols in --cas-symbols stop earlier (--cas-close, 15:15: 09:15..15:14 =
+    360 candles); from that day on every symbol is expected through 15:29 and
+    the CAS list is ignored. The day is taken from the file name. A run of
+    missing minutes <= --candle-max-gap (default 0 = strict) is tolerated.
+    With --expect-symbols a symbol absent from the file fails. Candles outside
+    the session bounds are only counted (info line), never a failure.
+    --no-cas-list (CAS list unavailable) checks every symbol only up to
+    --cas-close instead of guessing — pre-Dec-7 days only.
     Returns (ok, [report lines]).
     """
     schema = set(pq.read_schema(path).names)
@@ -600,13 +633,24 @@ def verify_candle_file(path, a):
     df = df[df["day"] == day_num]
 
     open_m, close_m, cas_m = _min_of_day(a.open_t), _min_of_day(a.close_t), _min_of_day(a.cas_close)
-    if a.no_cas_list:
+    # CAS 2.0 (effective --cas-v2-start, default 2026-12-07): from that day every
+    # symbol trades continuously to --close, so the CAS list / --cas-close /
+    # --no-cas-list no longer apply. Earlier days keep the original 15:15 rule.
+    day_date = pd.Timestamp(day_num * 86_400_000, unit="ms").date()
+    old_rule = day_date < a.cas_v2_start
+    if old_rule and a.no_cas_list:
         close_m = cas_m
-    cas = {_norm_sym(s) for s in a.cas_symbols.split(",") if s.strip()}
+    cas = {_norm_sym(s) for s in a.cas_symbols.split(",") if s.strip()} if old_rule else set()
     expect = [s.strip() for s in a.expect_symbols.split(",") if s.strip()]
 
     present = {k: np.unique(g.to_numpy()) for k, g in df.groupby("key")["minute"]}
     name_of = df.drop_duplicates("key").set_index("key")["name"].to_dict()
+
+    # Minutes the OpenAlgo history API was asked for and confirmed it has no candle for
+    # (written by the backfill's candle repair): accepted instead of failing the file forever.
+    accepted = _load_accept(getattr(a, "candle_accept_json", ""))
+    accepted_used = []                                  # (name, [minutes]) actually excused
+    missing_out = {}                                    # name -> [minute of day] still missing
 
     failed, outside = [], 0
     for key, minutes in present.items():
@@ -614,12 +658,19 @@ def verify_candle_file(path, a):
         expected = np.arange(open_m, end)
         outside += int(((minutes < open_m) | (minutes >= end)).any())
         missing = np.setdiff1d(expected, minutes)
+        excuse = accepted.get(key)
+        if excuse is not None and missing.size:
+            ex = missing[np.isin(missing, excuse)]
+            if ex.size:
+                accepted_used.append((name_of.get(key, key), ex.tolist()))
+                missing = np.setdiff1d(missing, ex)
         real = [(s, e) for s, e in _minute_runs(missing.tolist()) if (e - s + 1) > a.candle_max_gap]
         if real:
             n = sum(e - s + 1 for s, e in real)
             spans = ", ".join(_mm_hm(s) if s == e else f"{_mm_hm(s)}-{_mm_hm(e)}" for s, e in real[:6])
             more = f" (+{len(real) - 6} more run(s))" if len(real) > 6 else ""
             failed.append((n, name_of.get(key, key), spans + more, len(expected)))
+            missing_out[name_of.get(key, key)] = [int(m) for s_, e_ in real for m in range(s_, e_ + 1)]
 
     absent = [s for s in expect if _norm_sym(s) not in present]
     failed.sort(key=lambda t: (-t[0], t[1]))
@@ -636,10 +687,16 @@ def verify_candle_file(path, a):
         lines.append(f"  ABSENT symbol(s): {', '.join(absent[:20])}" + (f" (+{len(absent) - 20} more)" if len(absent) > 20 else ""))
     for n, name, spans, exp in failed:
         lines.append(f"  {name}: {n}/{exp} minute(s) missing: {spans}")
-    if a.no_cas_list:
+    if old_rule and a.no_cas_list:
         lines.append(f"  info: CAS symbol list unavailable — every symbol checked only up to {_mm_hm(cas_m - 1)}")
     elif outside:
         lines.append(f"  info: {outside} symbol(s) have candles outside session bounds (not a failure)")
+    if accepted_used:
+        shown = "; ".join(f"{n} {', '.join(_mm_hm(m) for m in ms[:4])}" + (f" (+{len(ms) - 4})" if len(ms) > 4 else "")
+                          for n, ms in accepted_used[:8])
+        lines.append(f"  info: {sum(len(ms) for _, ms in accepted_used)} minute(s) of {len(accepted_used)} symbol(s) accepted "
+                     f"as API-confirmed-empty (OpenAlgo history has no candle either): {shown}")
+    _write_missing_json(getattr(a, "candle_missing_json", ""), day_date, missing_out, absent)
     return ok, lines
 
 
@@ -686,11 +743,16 @@ def main(argv=None):
                                          "verdict, _s/_e = epoch seconds, inclusive) to this path — used by the "
                                          "backfill to re-fetch ONLY those seconds from Postgres")
     # 1m candle files (*_candle1m.parquet) are checked per MINUTE per symbol instead:
-    ap.add_argument("--cas-close", default="15:15", type=_parse_time, help="candle files: close for CAS symbols (default 15:15)")
-    ap.add_argument("--cas-symbols", default="", help="candle files: comma-separated symbols that close at --cas-close")
-    ap.add_argument("--no-cas-list", action="store_true", help="candle files: CAS list unavailable - check every symbol only up to --cas-close")
+    ap.add_argument("--cas-v2-start", default=date(2026, 12, 7), type=_parse_date,
+                    help="candle files: first day of the revised CAS, when every symbol trades to --close "
+                         "(default 2026-12-07); the 15:15 CAS rule below applies only to earlier days")
+    ap.add_argument("--cas-close", default="15:15", type=_parse_time, help="candle files, days before --cas-v2-start: close for CAS symbols (default 15:15)")
+    ap.add_argument("--cas-symbols", default="", help="candle files, days before --cas-v2-start: comma-separated symbols that close at --cas-close")
+    ap.add_argument("--no-cas-list", action="store_true", help="candle files, days before --cas-v2-start: CAS list unavailable - check every symbol only up to --cas-close")
     ap.add_argument("--expect-symbols", default="", help="candle files: comma-separated symbols that must be present")
     ap.add_argument("--candle-max-gap", type=int, default=0, help="candle files: tolerate missing runs of <= N minutes (default 0 = strict)")
+    ap.add_argument("--candle-missing-json", default="", help="candle files: write the still-missing minutes per symbol to this JSON file")
+    ap.add_argument("--candle-accept-json", default="", help="candle files: JSON {symbol: [minute of day]} of minutes confirmed empty upstream; accepted, not failed")
     a = ap.parse_args(argv)
 
     if a.open_t >= a.close_t:
